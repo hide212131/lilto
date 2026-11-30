@@ -20,10 +20,11 @@ const toolSchema = {
   properties: {
     operation: {
       type: "string",
-      enum: ["set_timer", "set_reminder_at", "set_daily_reminder", "create", "list", "update", "delete"],
-      description: "Operation to perform. Prefer set_timer, set_reminder_at, or set_daily_reminder."
+      enum: ["set_timer", "set_reminder_at", "set_daily_reminder", "create", "list", "update", "delete", "rebind"],
+      description:
+        "Operation to perform. Prefer set_timer, set_reminder_at, or set_daily_reminder. Use rebind (id only) to move an existing schedule to the current chat session."
     },
-    id: { type: "string", description: "Schedule ID. Required for update/delete." },
+    id: { type: "string", description: "Schedule ID. Required for update, delete, and rebind." },
     title: { type: "string", description: "Human-readable label for the schedule" },
     kind: { type: "string", enum: ["one_shot", "cron"], description: "Low-level schedule kind. Required only for create/update." },
     runAt: { type: "string", description: "Low-level RFC3339 timestamp for one-shot schedules. Use only with create/update." },
@@ -143,7 +144,8 @@ async function handleMessage(message: JsonRpcRequest): Promise<void> {
                 "Schedule notifications for the current chat session.",
                 "For timer/reminder requests, always use this tool instead of shell sleep, background jobs, or polling.",
                 "Prefer high-level operations: set_timer, set_reminder_at, set_daily_reminder.",
-                "Use low-level create/update only for complex schedules."
+                "Use low-level create/update only for complex schedules.",
+                'When the user asks to move an existing reminder or schedule to this chat, for example "send future notifications here" or "これからここにして", use rebind with only the schedule id. If the id is unknown, first call list with scope "all" to find it. Rebind moves future notifications and follow-up actions to the current chat and preserves the existing schedule and notification settings.'
               ].join(" "),
               inputSchema: toolSchema
             }

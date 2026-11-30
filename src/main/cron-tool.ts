@@ -11,7 +11,8 @@ type CronToolOperation =
   | "create"
   | "list"
   | "update"
-  | "delete";
+  | "delete"
+  | "rebind";
 
 type CronToolParams = {
   operation: CronToolOperation;
@@ -57,7 +58,8 @@ export async function createCronTool({
       "For timer/reminder requests, always use this tool instead of shell sleep, background jobs, or polling.",
       "Prefer high-level operations: set_timer (afterSeconds), set_reminder_at (date + time + timezone), set_daily_reminder (hour + minute + timezone).",
       "If the user wants the AI to continue with another action after the timer fires, set followUpInstruction to that concrete next step.",
-      "Use low-level create/update with runAt or cronExpr only for complex schedules that the high-level operations cannot express."
+      "Use low-level create/update with runAt or cronExpr only for complex schedules that the high-level operations cannot express.",
+      'When the user asks to move an existing reminder or schedule to this chat, for example "send future notifications here" or "これからここにして", use rebind with only the schedule id. If the id is unknown, first call list with scope "all" to find it. Rebind moves future notifications and follow-up actions to the current chat and preserves the existing schedule and notification settings.'
     ].join(" "),
     parameters: {
       type: "object",
@@ -65,10 +67,11 @@ export async function createCronTool({
       properties: {
         operation: {
           type: "string",
-          enum: ["set_timer", "set_reminder_at", "set_daily_reminder", "create", "list", "update", "delete"],
-          description: "Operation to perform. Prefer set_timer, set_reminder_at, or set_daily_reminder."
+          enum: ["set_timer", "set_reminder_at", "set_daily_reminder", "create", "list", "update", "delete", "rebind"],
+          description:
+            "Operation to perform. Prefer set_timer, set_reminder_at, or set_daily_reminder. Use rebind (id only) to move an existing schedule to the current chat session."
         },
-        id: { type: "string", description: "Schedule ID. Required for update/delete." },
+        id: { type: "string", description: "Schedule ID. Required for update, delete, and rebind." },
         title: { type: "string", description: "Human-readable label for the schedule" },
         kind: { type: "string", enum: ["one_shot", "cron"], description: "Low-level schedule kind. Required only for create/update." },
         runAt: { type: "string", description: "Low-level RFC3339 timestamp for one-shot schedules. Use only with create/update." },
@@ -128,6 +131,10 @@ export function createCronToolExecutor({
       };
     }
 
+    if (params.operation === "rebind") {
+      return rebindSchedule(params, currentSessionId, scheduler);
+    }
+
     if (params.operation === "delete") {
       if (!params.id) {
         throw new Error("delete operation requires id");
@@ -167,6 +174,53 @@ export function createCronToolExecutor({
     }
 
     throw new Error(`unsupported operation: ${params.operation satisfies never}`);
+  };
+}
+
+async function rebindSchedule(params: CronToolParams, currentSessionId: string, scheduler: SchedulerClient) {
+  const extraKeys = Object.keys(params).filter((key) => key !== "operation" && key !== "id");
+  if (extraKeys.length > 0) {
+    throw new Error("rebind operation accepts only operation and id");
+  }
+
+  const id = params.id;
+  if (typeof id !== "string" || id.trim() === "") {
+    throw new Error("rebind operation requires a non-empty schedule id");
+  }
+
+  if (isHeartbeatInternalScheduleId(id)) {
+    throw new Error(`Cannot rebind the internal Heartbeat schedule: ${id}.`);
+  }
+
+  const items = await scheduler.listSchedules();
+  const target = items.find((item) => item.id === id);
+  if (!target) {
+    throw new Error(`Schedule not found: ${id}.`);
+  }
+
+  let result;
+  try {
+    result = await scheduler.rebindSchedule(id, currentSessionId);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/due or has fired/i.test(message)) {
+      throw new Error(`Cannot rebind a one-shot schedule that is due or has fired: ${id}.`);
+    }
+    if (/not found/i.test(message)) {
+      throw new Error(`Schedule not found: ${id}.`);
+    }
+    throw error;
+  }
+
+  const { previousSessionId, schedule } = result;
+  const text =
+    previousSessionId === schedule.sessionId
+      ? `Schedule ${id} is already bound to current session ${schedule.sessionId}.`
+      : `Rebound schedule ${id} from session ${previousSessionId} to current session ${schedule.sessionId}.`;
+
+  return {
+    content: [{ type: "text", text }],
+    details: { previousSessionId, schedule }
   };
 }
 

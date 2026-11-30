@@ -121,3 +121,67 @@ test("cron-mcp-server は Codex 互換の JSONL transport で initialize/tools �
   assert.equal(bridge.requests[0].sessionId, "session-live");
   assert.equal(bridge.requests[0].type, "cron.call");
 });
+
+test("cron-mcp-server は tools/list で rebind の enum/id 説明/description を公開し、tools/call は env session と引数を別々に転送する", async (t) => {
+  const bridge = await startBridgeStub();
+  t.after(() => bridge.server.close());
+
+  const child = spawn(process.execPath, ["dist/main/cron-mcp-server.js"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      LILTO_CRON_BRIDGE_URL: bridge.url,
+      LILTO_CRON_BRIDGE_TOKEN: "test-token",
+      LILTO_CRON_SESSION_ID: "session-rebind-env"
+    },
+    stdio: ["pipe", "pipe", "pipe"]
+  });
+  t.after(() => child.kill());
+
+  child.stdin.write(`${JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "test-client", version: "1.0.0" }
+    }
+  })}\n`);
+  await waitForJsonLine(child);
+
+  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`);
+  const toolsListResponse = await waitForJsonLine(child);
+  const schema = toolsListResponse.result.tools[0].inputSchema;
+  assert.deepEqual(schema.properties.operation.enum, [
+    "set_timer",
+    "set_reminder_at",
+    "set_daily_reminder",
+    "create",
+    "list",
+    "update",
+    "delete",
+    "rebind"
+  ]);
+  assert.match(schema.properties.operation.description, /rebind/);
+  assert.match(schema.properties.id.description, /rebind/);
+  assert.match(toolsListResponse.result.tools[0].description, /rebind/);
+
+  child.stdin.write(`${JSON.stringify({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: "cron",
+      arguments: {
+        operation: "rebind",
+        id: "cron-xyz"
+      }
+    }
+  })}\n`);
+  await waitForJsonLine(child);
+  assert.equal(bridge.requests.length, 1);
+  assert.equal(bridge.requests[0].sessionId, "session-rebind-env");
+  assert.deepEqual(bridge.requests[0].params, { operation: "rebind", id: "cron-xyz" });
+});
