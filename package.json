@@ -1,6 +1,6 @@
 {
   "name": "lilt-o",
-  "version": "0.1.20",
+  "version": "0.1.21",
   "private": true,
   "author": "hide",
   "description": "Lilt-o desktop shell with Codex SDK bridge",
