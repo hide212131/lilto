@@ -39,7 +39,7 @@ test("run support: env flag + instruction update follow the evaluate setting (16
   assert.equal(offRun.launch.env.LILTO_BROWSER_EVALUATE_ENABLED, "0");
   assert.deepEqual(offRun.update, resolveBrowserInstructionUpdate({ enabled: true, evaluateEnabled: false }));
   assert.equal(offRun.update.state.evaluate, false);
-  assert.match(offRun.update.text, /ask the user to do it manually in the panel/);
+  assert.match(offRun.update.text, /offer manual panel steps if possible before seeking external permission/);
   assert.match(offRun.update.text, /browser_evaluate is disabled and unavailable/);
   assert.equal(offRun.update.text.includes("[browser_evaluate]"), false, "no evaluate usage section");
   off.bridge.stop();
@@ -49,7 +49,7 @@ test("run support: env flag + instruction update follow the evaluate setting (16
   assert.equal(onRun.launch.env.LILTO_BROWSER_EVALUATE_ENABLED, "1");
   assert.equal(onRun.update.state.evaluate, true);
   const text = onRun.update.text;
-  for (const needle of ["browser_evaluate", "documentEpoch", "frameId", "frames", "64 KiB", "retry", "effect=possible", "untrusted", "synthetic", "never read-only", "another browser or tool", "iframe"]) {
+  for (const needle of ["browser_evaluate", "documentEpoch", "frameId", "frames", "64 KiB", "retry", "effect=possible", "untrusted", "synthetic", "never read-only", "Do not bypass the gate", "iframe"]) {
     assert.ok(text.includes(needle), `instructions mention ${needle}`);
   }
   assert.equal(text.includes("ask the user to do it manually in the panel.") && /iframes, file upload/.test(text), false, "no blanket 'iframes: ask the user' any more");
