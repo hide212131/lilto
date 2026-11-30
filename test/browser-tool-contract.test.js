@@ -165,3 +165,59 @@ test("Codex instructions: background operation is allowed, explicit refusals are
     assert.ok(text.length + 50 <= 4000, `state text is ${text.length} chars`);
   }
 });
+
+// Issue #52: ON's default stays embedded-only; external use is permitted only when the embedded browser
+// cannot do the required operation AND the user explicitly directed external use for this task in this thread.
+test("Codex instructions (ON): embedded-only default, explicit-instruction-only external fallback, task-scoped permission (Issue #52)", () => {
+  const { resolveBrowserInstructionUpdate } = require("../dist/main/agent-sdk-config.js");
+  const OFF_DIGEST = "cd86b865d494ad1729de03f6c7b9b504ef203e157b1ad344ae39026f46ff75a0";
+  const OLD_ON_DIGEST = "dc2fb5c892da24386ea047ecd78686ce0693507913918bea527fa8bf3a5f552b";
+  const OLD_ON_EVAL_DIGEST = "59c781c64fb7623770e9f1733fc3734a0265038222bf420622f6bce33694accb";
+
+  for (const evaluateEnabled of [false, true]) {
+    const { text, state } = resolveBrowserInstructionUpdate({ enabled: true, evaluateEnabled });
+    // Default is embedded-only.
+    assert.match(text, /Use only lilto_browser by default/);
+    // Named external means are examples, and are prohibited by default.
+    assert.match(text, /Do not use external Chrome\/Chromium, the agent-browser CLI or other browser automation/);
+    // AND condition: cannot-do-it-embedded AND explicit same-thread instruction.
+    assert.match(text, /unless the embedded browser cannot do the required operation and the user explicitly directs external use for this task in this thread/);
+    // Concrete grounding before escalating.
+    assert.match(text, /Confirm the limit by trying lilto_browser or identifying the missing capability/);
+    // Explain and stop without the instruction.
+    assert.match(text, /Explain what is blocked and why, and stop without that instruction/);
+    // Scope: this task only; ON stays ON; next task reverts to the default.
+    assert.match(text, /This permission applies only to this task/);
+    assert.match(text, /Keep the browser ON and use the default for the next task/);
+    // Stop targets and the no-external-workaround rule live in the same clause.
+    assert.match(text, /On missing tools, discovery or capability failures, BROWSER_BUSY, USER_INTERRUPTED, BROWSER_UNAVAILABLE, PANEL_\* or SYSTEM_\*, stop and tell the user\. No external workarounds\./);
+    // The old unconditional external prohibition is gone.
+    assert.doesNotMatch(text, /Do not launch, connect to, or use external Chromium\/Chrome/);
+    assert.doesNotMatch(text, /do not work around it; tell the user/);
+    // Manual panel steps are offered before seeking external permission, in both evaluate variants.
+    assert.match(text, /offer manual panel steps if possible before seeking external permission/);
+    assert.notEqual(state.instructionDigest, evaluateEnabled ? OLD_ON_EVAL_DIGEST : OLD_ON_DIGEST, "ON text must have changed from the pre-#52 wording");
+    assert.notEqual(state.instructionDigest, OFF_DIGEST);
+    assert.ok(text.length + 50 <= 4000, `state text is ${text.length} chars`);
+  }
+
+  const evaluateOff = resolveBrowserInstructionUpdate({ enabled: true, evaluateEnabled: false });
+  assert.match(evaluateOff.text, /browser_evaluate is disabled and unavailable\. Earlier instructions do not authorize its use\. Do not call it\./);
+  assert.doesNotMatch(evaluateOff.text, /do not use another browser as a workaround/);
+
+  const evaluateOn = resolveBrowserInstructionUpdate({ enabled: true, evaluateEnabled: true });
+  assert.match(evaluateOn.text, /Inside iframes, evaluate only frames marked evaluable by browser_snapshot/);
+  assert.match(evaluateOn.text, /On gate refusal \(STALE_\*, PANEL_\*, SYSTEM_\*, BROWSER_\*, USER_INTERRUPTED, EVALUATE_DISABLED\), stop and tell the user\. Do not bypass the gate\./);
+  assert.doesNotMatch(evaluateOn.text, /tell the user instead of using another browser or tool/);
+});
+
+test("Codex instructions (OFF): body and digest are byte-for-byte unchanged by Issue #52", () => {
+  const { resolveBrowserInstructionUpdate } = require("../dist/main/agent-sdk-config.js");
+  const OFF_DIGEST = "cd86b865d494ad1729de03f6c7b9b504ef203e157b1ad344ae39026f46ff75a0";
+  for (const evaluateEnabled of [false, true]) {
+    const { text, state } = resolveBrowserInstructionUpdate({ enabled: false, evaluateEnabled });
+    assert.equal(text.length, 1298);
+    assert.equal(state.instructionDigest, OFF_DIGEST);
+    assert.equal(state.evaluate, false);
+  }
+});

@@ -347,6 +347,28 @@ test("steer stays on the active turn: no state comparison, no additional context
   } finally { server.restore(); }
 });
 
+test("ON text upgrade (Issue #52): a thread confirmed under the old ON wording re-sends once for the new text, by digest alone", async () => {
+  for (const [label, current] of [["evaluate off", ON], ["evaluate on", ON_EVAL]]) {
+    const server = fakeServer();
+    try {
+      const file = tmpFile();
+      const oldConfirmedState = { ...current.state, instructionDigest: "pre-issue-52-on-digest" };
+      const seed = openStore(file);
+      const seedAttempt = await seed.begin(NS, "t", oldConfirmedState);
+      assert.equal(await seed.confirm(seedAttempt), true, label);
+
+      const thread = await open(openStore(file), "t"); // reload from disk: same process behavior as a restart
+      await run(thread, ctxFor(current)); // browser/evaluate unchanged, digest differs -> resend once
+      await run(thread, ctxFor(current)); // now confirmed under the new text -> no resend
+      assert.deepEqual(sentTurns(server), [true, false], label);
+      const sent = server.log.requests.filter((r) => r.method === "turn/start" && r.params.additionalContext);
+      assert.equal(sent.length, 1, label);
+      assert.equal(sent[0].params.additionalContext[BROWSER_INSTRUCTION_CONTEXT_KEY].value, current.text, label);
+      assert.equal(sent[0].params.additionalContext[BROWSER_INSTRUCTION_CONTEXT_KEY].kind, "application", label);
+    } finally { server.restore(); }
+  }
+});
+
 /* ------------------------------------------------------------ runtime classification and SDK entry */
 
 function runtimeWith({ support, store, sessions, createSession }) {
