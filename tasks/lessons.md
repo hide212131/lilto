@@ -1,5 +1,17 @@
 # Lessons
 
+## 2026-11-30 Share mutable per-job state behind a per-job async lock so a rebind-style command can safely touch a running timer/cron job
+
+| Change | Mistake/Context | Rule to repeat |
+|---|---|---|
+| Issue #51（スケジュールを現在のスレッドへ付け替える `cron rebind`）で、daemon（Rust）の起動済みジョブが発火クロージャへ通知先をムーブでキャプチャしていたため、DB の `notification_json.session_id` を更新しても稼働中ジョブの発火先は変わらなかった。 | 最初は「DB を書き換えれば十分」に見えたが、`Job::new_one_shot_async` / `new_async_tz` のクロージャは登録時に値をキャプチャするため、登録後の更新はジョブに反映されない。かつ rebind コマンドと発火クロージャは別の非同期タスクで並行に走るため、素朴な「DB 更新→メモリ更新」の2段処理は、その間に発火が割り込むと二重発火や無効化済み one-shot の再有効化を招く。 | 稼働中ジョブの通知先など「発火クロージャと外部コマンドの両方が触る可変状態」は、ジョブごとの `Arc<tokio::sync::Mutex<...>>` で共有し、発火側は「ロック取得→consumed フラグ確認とフラグ立てとpayload読み取り→ロック解放→非同期後処理（DB無効化等）」の順に、ロックを async の await を挟まずに素早く手放す。rebind 側は「DB 書き込みが成功するまでメモリを変更しない」を守りつつ同じロックで直列化する。期限切れ・発火済みの one-shot を誤って再有効化しないことを単体テストで固定する。 |
+
+## 2026-11-30 node --test の相対未来日付はハードコードせず、環境の「今日」から計算する
+
+| Change | Mistake/Context | Rule to repeat |
+|---|---|---|
+| cron rebind の unit テストで one_shot の `runAt` を "2026-05-08" のような固定未来日付にしたところ、セッションの「今日」が 2026-11-30 だったため既に過去になっており、「期限到達済みは rebind できない」ロジックに誤検知され原因不明に見えるテスト失敗になった。 | 一見「十分未来の日付」を書いたつもりでも、セッション開始時点の実際の日付を確認していなかった。 | 相対的な「未来」「過去」を固定文字列の日付でテストに埋め込む前に、実行環境の現在日時（システムリマインダーや `date` コマンド）を確認する。可能なら `Date.now() + N` のような相対計算で未来/過去を表現し、ハードコードした絶対日付に依存しない。 |
+
 ## 2026-11-14 Lit component DOM assertions need a real-Chromium verify script, not node --test
 
 | Change | Mistake/Context | Rule to repeat |

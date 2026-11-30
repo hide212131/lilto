@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use cron::Schedule;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -16,7 +16,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_cron_scheduler::{Job, JobScheduler};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ScheduleKind {
     OneShot,
@@ -77,6 +77,11 @@ enum Command {
         request_id: String,
         id: String,
     },
+    Rebind {
+        request_id: String,
+        id: String,
+        session_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -94,7 +99,20 @@ struct UpsertSchedule {
 struct SchedulerState {
     db_path: PathBuf,
     scheduler: JobScheduler,
-    jobs: Arc<AsyncMutex<HashMap<String, Uuid>>>,
+    jobs: Arc<AsyncMutex<HashMap<String, JobEntry>>>,
+}
+
+#[derive(Clone)]
+struct JobEntry {
+    job_id: Uuid,
+    notification: Arc<AsyncMutex<SharedNotification>>,
+}
+
+struct SharedNotification {
+    payload: NotificationPayload,
+    // Only meaningful for one_shot jobs: set once the fire handler has
+    // claimed this job's payload, before the async DB disable completes.
+    consumed: bool,
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -209,7 +227,86 @@ async fn handle_command(
                 "result": { "id": id, "deleted": true }
             }))
         }
+        Command::Rebind {
+            request_id,
+            id,
+            session_id,
+        } => match rebind_schedule(state, &id, &session_id).await {
+            Ok(result) => Ok(json!({
+                "type": "response",
+                "request_id": request_id,
+                "ok": true,
+                "result": result
+            })),
+            Err(error) => Ok(json!({
+                "type": "response",
+                "request_id": request_id,
+                "ok": false,
+                "error": { "message": format!("{:#}", error) }
+            })),
+        },
     }
+}
+
+async fn rebind_schedule(state: &SchedulerState, id: &str, session_id: &str) -> Result<Value> {
+    let record = load_schedule(&state.db_path, id)?
+        .filter(|record| record.enabled)
+        .ok_or_else(|| anyhow!("schedule not found: {}", id))?;
+
+    let notification = {
+        let jobs = state.jobs.lock().await;
+        jobs.get(id)
+            .map(|entry| entry.notification.clone())
+            .ok_or_else(|| anyhow!("schedule job not registered: {}", id))?
+    };
+
+    let mut guard = notification.lock().await;
+    if guard.consumed {
+        return Err(anyhow!("one_shot schedule is due or has fired: {}", id));
+    }
+    if record.kind == ScheduleKind::OneShot {
+        if let Some(run_at) = record.run_at_utc.as_deref() {
+            let run_at = DateTime::parse_from_rfc3339(run_at)
+                .context("invalid stored run_at_utc")?
+                .with_timezone(&Utc);
+            if run_at <= Utc::now() {
+                return Err(anyhow!("one_shot schedule is due or has fired: {}", id));
+            }
+        }
+    }
+
+    let previous_session_id = guard.payload.session_id.clone();
+    if previous_session_id == session_id {
+        let summary = schedule_to_summary(&record)?;
+        return Ok(json!({
+            "previous_session_id": previous_session_id,
+            "schedule": summary
+        }));
+    }
+
+    let new_session_id = session_id.to_string();
+    let db_path = state.db_path.clone();
+    let update_id = id.to_string();
+    let update_session_id = new_session_id.clone();
+    let affected = tokio::task::spawn_blocking(move || {
+        update_notification_session(&db_path, &update_id, &update_session_id)
+    })
+    .await??;
+    if affected == 0 {
+        return Err(anyhow!("schedule not found: {}", id));
+    }
+
+    guard.payload.session_id = new_session_id.clone();
+    drop(guard);
+
+    let mut updated_record = record;
+    updated_record.notification.session_id = new_session_id;
+    let summary = schedule_to_summary(&updated_record)?;
+
+    Ok(json!({
+        "previous_session_id": previous_session_id,
+        "schedule": summary
+    }))
 }
 
 fn upsert_to_record(
@@ -269,10 +366,20 @@ async fn register_schedule(
     record: ScheduleRecord,
     stdout_lock: Arc<Mutex<()>>,
 ) -> Result<()> {
-    let job = build_job(state, record.clone(), stdout_lock).await?;
+    let notification = Arc::new(AsyncMutex::new(SharedNotification {
+        payload: record.notification.clone(),
+        consumed: false,
+    }));
+    let job = build_job(state, record.clone(), stdout_lock, notification.clone()).await?;
     let guid = job.guid();
     state.scheduler.add(job).await?;
-    state.jobs.lock().await.insert(record.id.clone(), guid);
+    state.jobs.lock().await.insert(
+        record.id.clone(),
+        JobEntry {
+            job_id: guid,
+            notification,
+        },
+    );
     Ok(())
 }
 
@@ -280,6 +387,7 @@ async fn build_job(
     state: &SchedulerState,
     record: ScheduleRecord,
     stdout_lock: Arc<Mutex<()>>,
+    notification: Arc<AsyncMutex<SharedNotification>>,
 ) -> Result<Job> {
     match record.kind {
         ScheduleKind::OneShot => {
@@ -303,23 +411,30 @@ async fn build_job(
                 .to_std()
                 .context("failed to calculate one_shot delay")?;
             let row_id = record.id.clone();
-            let notification = record.notification.clone();
             let db_path = state.db_path.clone();
             let jobs = state.jobs.clone();
 
             Job::new_one_shot_async(delay, move |_uuid, _l| {
                 let row_id = row_id.clone();
-                let notification = notification.clone();
                 let db_path = db_path.clone();
                 let jobs = jobs.clone();
                 let stdout_lock = stdout_lock.clone();
+                let notification = notification.clone();
                 Box::pin(async move {
+                    let payload = {
+                        let mut guard = notification.lock().await;
+                        if guard.consumed {
+                            return;
+                        }
+                        guard.consumed = true;
+                        guard.payload.clone()
+                    };
                     print_json(
                         &stdout_lock,
                         json!({
                             "type": "fired",
                             "id": row_id,
-                            "notification": notification,
+                            "notification": payload,
                             "fired_at": Utc::now().to_rfc3339()
                         }),
                     );
@@ -343,19 +458,22 @@ async fn build_job(
                 .parse()
                 .with_context(|| format!("invalid timezone: {}", record.timezone))?;
             let row_id = record.id.clone();
-            let notification = record.notification.clone();
 
             Job::new_async_tz(cron_expr.as_str(), timezone, move |_uuid, _l| {
                 let row_id = row_id.clone();
-                let notification = notification.clone();
                 let stdout_lock = stdout_lock.clone();
+                let notification = notification.clone();
                 Box::pin(async move {
+                    let payload = {
+                        let guard = notification.lock().await;
+                        guard.payload.clone()
+                    };
                     print_json(
                         &stdout_lock,
                         json!({
                             "type": "fired",
                             "id": row_id,
-                            "notification": notification,
+                            "notification": payload,
                             "fired_at": Utc::now().to_rfc3339()
                         }),
                     );
@@ -367,8 +485,8 @@ async fn build_job(
 }
 
 async fn unregister_schedule(state: &SchedulerState, id: &str) -> Result<()> {
-    if let Some(job_id) = state.jobs.lock().await.remove(id) {
-        state.scheduler.remove(&job_id).await?;
+    if let Some(entry) = state.jobs.lock().await.remove(id) {
+        state.scheduler.remove(&entry.job_id).await?;
     }
     Ok(())
 }
@@ -493,6 +611,72 @@ fn load_enabled_schedules(db_path: &Path) -> Result<Vec<ScheduleRecord>> {
         out.push(row?);
     }
     Ok(out)
+}
+
+fn load_schedule(db_path: &Path, id: &str) -> Result<Option<ScheduleRecord>> {
+    let conn = Connection::open(db_path)?;
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT id, title, kind, run_at_utc, cron_expr, timezone, notification_json, enabled
+        FROM schedules
+        WHERE id = ?1
+        "#,
+    )?;
+    let record = stmt
+        .query_row(params![id], |row| {
+            let kind: String = row.get(2)?;
+            let notification_json: String = row.get(6)?;
+            let notification = serde_json::from_str::<NotificationPayload>(&notification_json)
+                .map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        notification_json.len(),
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+            Ok(ScheduleRecord {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                kind: str_to_kind(&kind).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        kind.len(),
+                        rusqlite::types::Type::Text,
+                        Box::new(IoError::new(IoErrorKind::InvalidData, error)),
+                    )
+                })?,
+                run_at_utc: row.get(3)?,
+                cron_expr: row.get(4)?,
+                timezone: row.get(5)?,
+                notification,
+                enabled: row.get::<_, i64>(7)? == 1,
+            })
+        })
+        .optional()?;
+    Ok(record)
+}
+
+fn update_notification_session(db_path: &Path, id: &str, session_id: &str) -> Result<usize> {
+    let conn = Connection::open(db_path)?;
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT notification_json FROM schedules WHERE id = ?1 AND enabled = 1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(existing) = existing else {
+        return Ok(0);
+    };
+    let mut value: Value = serde_json::from_str(&existing)?;
+    if let Value::Object(ref mut map) = value {
+        map.insert("session_id".to_string(), Value::String(session_id.to_string()));
+    }
+    let updated = serde_json::to_string(&value)?;
+    let affected = conn.execute(
+        "UPDATE schedules SET notification_json = ?1 WHERE id = ?2 AND enabled = 1",
+        params![updated, id],
+    )?;
+    Ok(affected)
 }
 
 fn has_enabled_schedule(db_path: &Path, id: &str) -> Result<bool> {

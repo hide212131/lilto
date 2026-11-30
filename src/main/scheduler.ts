@@ -27,11 +27,17 @@ type SchedulerFired = {
 
 type SchedulerEnvelope = SchedulerReady | SchedulerFired | SchedulerResponse<unknown> | { type: "error"; message: string };
 
+export type SchedulerRebindResult = {
+  previousSessionId: string;
+  schedule: SchedulerScheduleSummary;
+};
+
 export interface SchedulerClient {
   createSchedule(input: SchedulerCreateInput): Promise<SchedulerScheduleSummary>;
   listSchedules(): Promise<SchedulerScheduleSummary[]>;
   updateSchedule(id: string, input: SchedulerCreateInput): Promise<SchedulerScheduleSummary>;
   deleteSchedule(id: string): Promise<void>;
+  rebindSchedule(id: string, sessionId: string): Promise<SchedulerRebindResult>;
   start(): Promise<void>;
 }
 
@@ -215,6 +221,14 @@ export class SchedulerService implements SchedulerClient {
     await this.sendCommand({ cmd: "delete", id });
   }
 
+  async rebindSchedule(id: string, sessionId: string): Promise<SchedulerRebindResult> {
+    return this.sendCommand<SchedulerRebindResult>({
+      cmd: "rebind",
+      id,
+      session_id: sessionId
+    });
+  }
+
   private resolveBinaryPath(): string {
     const executable = process.platform === "win32" ? "scheduler-daemon.exe" : "scheduler-daemon";
     const developmentCandidates = [
@@ -334,6 +348,13 @@ export class SchedulerService implements SchedulerClient {
     if (Array.isArray(record.items)) {
       return {
         items: record.items.map((item) => this.normalizeSummaryFields(item))
+      };
+    }
+    if (record.schedule && typeof record.schedule === "object" && !Array.isArray(record.schedule)) {
+      return {
+        previousSessionId:
+          typeof record.previous_session_id === "string" ? record.previous_session_id : record.previousSessionId,
+        schedule: this.normalizeSummaryFields(record.schedule)
       };
     }
     return {
