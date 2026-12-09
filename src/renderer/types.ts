@@ -131,6 +131,18 @@ export type AssistantProgress = {
   pendingLabel?: string;
 };
 
+export type ChoiceResponseId = { conversationId?: string; threadId: string; itemId: string };
+
+/** State of an assistant message's choice buttons (Issue #58). Absent = plain text, no buttons. */
+export type ChoiceButtonsState = {
+  displayText: string;
+  choices: string[];
+  /** "pending" (clickable) only for the live, still-current set; absent/other states render read-only. */
+  state?: "pending" | "selecting" | "selected" | "failed" | "expired";
+  selectedChoiceIndex?: number;
+  responseId?: ChoiceResponseId;
+};
+
 export type Message = {
   images?: PromptImage[];
   id: string;
@@ -141,6 +153,7 @@ export type Message = {
   persisted?: boolean;
   pending?: boolean;
   progress?: AssistantProgress;
+  choiceButtons?: ChoiceButtonsState;
 };
 
 export type Session = {
@@ -164,7 +177,7 @@ declare global {
         backendSessionId?: string | null,
         options?: { silent?: boolean; freshContext?: boolean; images?: PromptImage[] }
       ) => Promise<
-        | { ok: true; requestId: string; response: { text: string } }
+        | { ok: true; requestId: string; response: { text: string; choices?: string[]; displayText?: string; responseId?: ChoiceResponseId } }
         | { ok: false; requestId?: string; error?: { code?: string; message?: string; retryable?: boolean } }
       >;
       abortPrompt: (conversationId: string) => Promise<{ ok: boolean }>;

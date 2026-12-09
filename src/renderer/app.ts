@@ -744,6 +744,7 @@ export class LiltApp extends LitElement {
               @load-history=${this._onLoadHistory}
               .showToolExecutionDetails=${this.providerSettings.chatSettings?.showToolExecutionDetails ?? false}
               @retry-message=${this._onRetryMessage}
+              @choice-selected=${this._onChoiceSelected}
             ></lilt-message-list>
             <lilt-composer
               .disabled=${!this._canSend()}
@@ -1193,12 +1194,21 @@ export class LiltApp extends LitElement {
     if (this._currentSessionId) void window.lilto.abortPrompt(this._currentSessionId);
   }
 
-  private async _doSend(text: string, images: PromptImage[] = []) {
-    const conversationId = this._currentSessionId;
+  private async _doSend(
+    text: string,
+    images: PromptImage[] = [],
+    options?: { conversationIdOverride?: string; choiceOrigin?: { originMessageId: string; userMessageId: string } }
+  ) {
+    const conversationId = options?.conversationIdOverride ?? this._currentSessionId;
     if (!conversationId) {
       this._addMessage("error", "UNEXPECTED: 会話セッションを開始できませんでした");
       return;
     }
+    const choiceOrigin = options?.choiceOrigin;
+    // A new turn being accepted (free input, retry, or a choice answer) invalidates any choice set
+    // still "pending" in this conversation; a choice answer's own origin message is already
+    // "selecting" by the time its caller gets here, so it is left untouched.
+    this._expirePendingChoices(conversationId);
 
     const pendingMessageId = this._appendMessageToSession(conversationId, {
       id: this._nextMessageId(),
@@ -1240,8 +1250,17 @@ export class LiltApp extends LitElement {
         this._updateSessionMessage(conversationId, pendingMessageId, {
           text: result.response.text,
           pending: false,
-          progress: this._buildProgress(run)
+          progress: this._buildProgress(run),
+          choiceButtons: result.response.choices?.length
+            ? {
+                displayText: result.response.displayText ?? result.response.text,
+                choices: result.response.choices,
+                state: "pending",
+                responseId: result.response.responseId
+              }
+            : undefined
         });
+        if (choiceOrigin) this._markChoiceOriginSettled(conversationId, choiceOrigin.originMessageId, "selected");
         await this._refreshConversation(conversationId);
         await this.updateComplete;
         if (this._currentSessionId === conversationId) {
@@ -1250,7 +1269,17 @@ export class LiltApp extends LitElement {
         return;
       }
       const error = result.error ?? { code: "UNKNOWN", message: "不明なエラー" };
-      if (error.code === "ABORTED") {
+      if (choiceOrigin) {
+        this._removeSessionMessage(conversationId, choiceOrigin.userMessageId);
+        this._removeSessionMessage(conversationId, pendingMessageId);
+        this._markChoiceOriginSettled(conversationId, choiceOrigin.originMessageId, "failed");
+        this._appendMessageToSession(conversationId, {
+          id: this._nextMessageId(),
+          role: "error",
+          text: "選択による送信を確認できませんでした"
+        });
+        await this._refreshConversation(conversationId);
+      } else if (error.code === "ABORTED") {
         this._updateSessionMessage(conversationId, pendingMessageId, {
           text: "",
           pending: false,
@@ -1276,15 +1305,26 @@ export class LiltApp extends LitElement {
         }
       }
     } catch (err) {
-      this._restoreConversationDraft(conversationId, text);
-      this._composer.restoreImages(images, conversationId);
       this._markForegroundResponseReceived(run, undefined, null, "failed", String(err));
       this._removeSessionMessage(conversationId, pendingMessageId);
-      this._appendMessageToSession(conversationId, {
-        id: this._nextMessageId(),
-        role: "error",
-        text: `UNEXPECTED: ${String(err)}`
-      });
+      if (choiceOrigin) {
+        this._removeSessionMessage(conversationId, choiceOrigin.userMessageId);
+        this._markChoiceOriginSettled(conversationId, choiceOrigin.originMessageId, "failed");
+        this._appendMessageToSession(conversationId, {
+          id: this._nextMessageId(),
+          role: "error",
+          text: "選択による送信を確認できませんでした"
+        });
+        await this._refreshConversation(conversationId);
+      } else {
+        this._restoreConversationDraft(conversationId, text);
+        this._composer.restoreImages(images, conversationId);
+        this._appendMessageToSession(conversationId, {
+          id: this._nextMessageId(),
+          role: "error",
+          text: `UNEXPECTED: ${String(err)}`
+        });
+      }
     } finally {
       this._conversationLoopStates.set(conversationId, run.loopState);
       if (this._conversationRuns.get(conversationId) === run) this._conversationRuns.delete(conversationId);
@@ -1839,6 +1879,44 @@ export class LiltApp extends LitElement {
         message.id === messageId ? { ...message, ...patch } : message
       );
     }
+  }
+
+  private _expirePendingChoices(sessionId: string) {
+    const expire = (messages: Message[]) => messages.map((message) =>
+      message.choiceButtons?.state === "pending"
+        ? { ...message, choiceButtons: { ...message.choiceButtons, state: "expired" as const } }
+        : message);
+    this._updateSession(sessionId, (session) => ({ ...session, messages: expire(session.messages) }));
+    if (this._currentSessionId === sessionId) {
+      this.messages = expire(this.messages);
+    }
+  }
+
+  private _markChoiceOriginSettled(sessionId: string, messageId: string, state: "selected" | "failed") {
+    const message = (this.sessions.find((session) => session.id === sessionId)?.messages ?? [])
+      .find((entry) => entry.id === messageId);
+    if (!message?.choiceButtons) return;
+    this._updateSessionMessage(sessionId, messageId, { choiceButtons: { ...message.choiceButtons, state } });
+  }
+
+  private async _onChoiceSelected(e: CustomEvent<{ conversationId: string; messageId: string; index: number }>) {
+    const { conversationId, messageId, index } = e.detail;
+    if (this._currentSessionId !== conversationId) return;
+    if (this._creatingConversation || this._sessionActions.isBusy(conversationId) || this.isSending) return;
+    if (!this._canSend()) return;
+    const message = this.messages.find((entry) => entry.id === messageId);
+    const choiceButtons = message?.choiceButtons;
+    if (!choiceButtons || choiceButtons.state !== "pending") return;
+    const label = choiceButtons.choices[index];
+    if (typeof label !== "string") return;
+    this._updateSessionMessage(conversationId, messageId, {
+      choiceButtons: { ...choiceButtons, state: "selecting", selectedChoiceIndex: index }
+    });
+    const userMessageId = this._appendMessageToSession(conversationId, {
+      id: this._nextMessageId(), role: "user", text: label, images: []
+    });
+    this._saveCurrentSession();
+    await this._doSend(label, [], { conversationIdOverride: conversationId, choiceOrigin: { originMessageId: messageId, userMessageId } });
   }
 
   private _removeSessionMessage(sessionId: string, messageId: string) {

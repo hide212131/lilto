@@ -6,6 +6,7 @@ type ConversationMessage = {
   progress?: unknown;
   images?: { dataUrl: string }[];
   requestId?: string;
+  choiceButtons?: { state?: string } & Record<string, unknown>;
 };
 
 export function mergeSessionMessages<T extends ConversationMessage>(hydratedMessages: T[], localMessages: T[]): T[] {
@@ -36,11 +37,14 @@ export function mergeSessionMessages<T extends ConversationMessage>(hydratedMess
     }
     if (index !== -1) {
       matchedIndexes.add(index);
-      if (message.progress) {
+      // A live message's own choice-button state (pending/selecting/selected/...) is never derivable
+      // from the hydrated/read-only projection: carry it forward onto whichever row the merge lands on.
+      if (message.progress || message.choiceButtons?.state) {
         const hydrated = hydratedOverrides.get(index) ?? hydratedMessages[index];
         hydratedOverrides.set(index, {
           ...hydrated,
-          progress: message.progress,
+          ...(message.progress ? { progress: message.progress } : {}),
+          ...(message.choiceButtons?.state ? { choiceButtons: message.choiceButtons } : {}),
           requestId: message.requestId ?? hydrated.requestId
         });
       }
