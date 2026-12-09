@@ -28,7 +28,12 @@ export type RuntimeModel = {
  * `update` is the state lilto must have announced to the thread; `launch` is the run-scoped capability and
  * exists only while the browser is ON, so cached threads never hold a token.
  */
-export type BrowserRunOptions = { update: BrowserInstructionUpdate; launch?: BrowserMcpLaunch };
+/**
+ * `instructionScope: "turn"` marks a capability issued for a single turn on a brand-new auxiliary thread (a
+ * targeted scheduler follow-up): the App Server adapter must not touch the persistent instruction store, must
+ * always send the update, and must not reuse this across turns.
+ */
+export type BrowserRunOptions = { update: BrowserInstructionUpdate; launch?: BrowserMcpLaunch; instructionScope?: "turn" };
 
 export type RunStreamedOptions = { signal?: AbortSignal; images?: PromptImage[]; browserRun?: BrowserRunOptions };
 

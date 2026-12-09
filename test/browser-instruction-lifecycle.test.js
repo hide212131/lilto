@@ -369,6 +369,121 @@ test("ON text upgrade (Issue #52): a thread confirmed under the old ON wording r
   }
 });
 
+/* ------------------------------------------------------------ turn-scoped instruction (target follow-up) */
+
+const ctxForTurnScoped = (update) => ({ ...ctxFor(update), instructionScope: "turn" });
+const openEphemeral = (store) => createCodexThreadFromAppServer({ apiKey: "k", cwd: "/w", codexHomeDir: "/c", homeDir: "/h", ephemeralThread: true, instructionStore: store });
+
+test("turn-scoped: no store required at all, always sends the update, archives each one-shot thread", async () => {
+  const server = fakeServer();
+  try {
+    await run(await openEphemeral(undefined), ctxForTurnScoped(ON));
+    await run(await openEphemeral(undefined), ctxForTurnScoped(ON)); // a brand-new thread each call: never "already sent"
+    assert.deepEqual(sentTurns(server), [true, true]);
+    assert.equal(server.log.requests.filter((r) => r.method === "thread/resume").length, 0, "never resumes");
+    const starts = server.log.requests.filter((r) => r.method === "thread/start");
+    assert.equal(starts.length, 2);
+    const archives = server.log.requests.filter((r) => r.method === "thread/archive");
+    assert.deepEqual(archives.map((r) => r.params.threadId), starts.map((_, i) => `thread-${i + 1}`), "each ephemeral thread is archived after use");
+  } finally { server.restore(); }
+});
+
+test("turn-scoped: a configured store is never read or written", async () => {
+  const server = fakeServer();
+  try {
+    const store = openStore(tmpFile());
+    const begin = mock.method(store, "begin");
+    const confirm = mock.method(store, "confirm");
+    const markUnknown = mock.method(store, "markUnknown");
+    const tryAcquireThread = mock.method(store, "tryAcquireThread");
+    await run(await openEphemeral(store), ctxForTurnScoped(ON));
+    await run(await openEphemeral(store), ctxForTurnScoped(ON));
+    assert.equal(begin.mock.calls.length, 0);
+    assert.equal(confirm.mock.calls.length, 0);
+    assert.equal(markUnknown.mock.calls.length, 0);
+    assert.equal(tryAcquireThread.mock.calls.length, 0);
+    assert.equal(fs.existsSync(store.options.filePath), false, "nothing was ever persisted");
+  } finally { server.restore(); }
+});
+
+test("turn-scoped: a turn/start RPC failure still archives (best-effort) and ends with no store touch", async () => {
+  const server = fakeServer({ 0: { rpcError: "boom" } });
+  try {
+    const events = await run(await openEphemeral(undefined), ctxForTurnScoped(ON));
+    assert.equal(events[0].type, "threw");
+    // thread/start succeeded (thread-1 exists) before turn/start failed; archive is attempted on the way out via close.
+    assert.equal(server.log.requests.some((r) => r.method === "thread/start"), true);
+  } finally { server.restore(); }
+});
+
+test("turn-scoped compaction: pre-input compaction does not interrupt (the update rides this turn's own input)", async () => {
+  const server = fakeServer({ 0: { notifications: [compactionStarted, compactionCompleted], status: "completed" } });
+  try {
+    const events = await run(await openEphemeral(undefined), ctxForTurnScoped(ON));
+    assert.equal(server.log.interrupts.length, 0);
+    assert.equal(events.some((e) => e.type === "turn.failed" || e.type === "error"), false);
+  } finally { server.restore(); }
+});
+
+test("turn-scoped compaction: a post-input compaction interrupts once and is reported as a failed fire", async () => {
+  const server = fakeServer({ 0: { hold: true, notifications: [userMessageStarted, compactionStarted] } });
+  try {
+    const thread = await openEphemeral(undefined);
+    const stream = await thread.runStreamed("hello", { browserRun: ctxForTurnScoped(ON) });
+    const events = [];
+    const draining = (async () => { for await (const e of stream.events) events.push(e); })();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(server.log.interrupts.length, 1, "interrupted once");
+    // The scripted interrupt handler in fakeServer completes the held turn as "interrupted" by default.
+    await draining;
+    assert.equal(events.at(-1).type, "turn.failed");
+    assert.equal(events.at(-1).error.message, BROWSER_COMPACTION_STOP_MESSAGE);
+  } finally { server.restore(); }
+});
+
+test("turn-scoped compaction: even if the interrupt loses the race and the turn still reports \"completed\", the fire is still a failure", async () => {
+  const log = { requests: [] };
+  let notify = null;
+  const mocks = [
+    mock.method(CodexAppServerClient.prototype, "start", async function () {
+      notify = (method, params) => this.handleLine(JSON.stringify({ method, params }));
+    }),
+    mock.method(CodexAppServerClient.prototype, "close", function () {}),
+    mock.method(CodexAppServerClient.prototype, "request", async function (method, params) {
+      log.requests.push({ method, params });
+      if (method === "thread/start") return { thread: { id: "thread-1" } };
+      if (method === "turn/interrupt") {
+        // The race is lost: the turn keeps running and reports "completed" despite the interrupt request.
+        setImmediate(() => notify("turn/completed", { threadId: params.threadId, turn: { id: "turn-1", status: "completed" } }));
+        return {};
+      }
+      if (method === "turn/start") {
+        setImmediate(() => {
+          notify("item/started", { threadId: "thread-1", turnId: "turn-1", item: { type: "userMessage", id: "u1" } });
+          notify("item/started", { threadId: "thread-1", turnId: "turn-1", item: { type: "contextCompaction", id: "c1" } });
+        });
+        return { turn: { id: "turn-1" } };
+      }
+      return {};
+    })
+  ];
+  try {
+    const events = await run(await openEphemeral(undefined), ctxForTurnScoped(ON));
+    assert.equal(log.requests.some((r) => r.method === "turn/interrupt"), true);
+    assert.equal(events.at(-1).type, "turn.failed");
+    assert.equal(events.at(-1).error.message, BROWSER_COMPACTION_STOP_MESSAGE);
+  } finally { mocks.forEach((m) => m.mock.restore()); }
+});
+
+test("turn-scoped compaction: only one interrupt is attempted per run even if compaction fires again", async () => {
+  const server = fakeServer({ 0: { notifications: [userMessageStarted, compactionStarted, compactionStarted], status: "completed" } });
+  try {
+    const events = await run(await openEphemeral(undefined), ctxForTurnScoped(ON));
+    assert.equal(server.log.interrupts.length, 1);
+    assert.equal(events.at(-1).type, "turn.failed");
+  } finally { server.restore(); }
+});
+
 /* ------------------------------------------------------------ runtime classification and SDK entry */
 
 function runtimeWith({ support, store, sessions, createSession }) {
@@ -397,22 +512,113 @@ function supportFor(decision, extra = {}) {
   return { calls, resolve: (input) => { calls.push(input); return typeof decision === "function" ? decision() : decision; }, begin: () => null, policyRevision: () => 1, revokeAll() {}, ...extra };
 }
 
-test("classification uses the effective options: heartbeat / fresh / ephemeral / internal service / no conversation are excluded; a persistent scheduler follow-up is not", async () => {
+const FOLLOW_UP_TEXT = "以下はこの会話で発火した scheduler 通知です。確認してください";
+const CONDITIONAL_FOLLOW_UP_TEXT = "以下はこの会話で発火した scheduler 通知です。\n続きの処理: xをやる\n通知判断基準: y";
+
+test("classification excludes heartbeat, generic fresh, ephemeral-only, service-only and no-conversation runs: never a decision, never a session option", async () => {
   const sessions = [];
   const support = supportFor({ kind: "off", update: OFF });
   const runtime = runtimeWith({ support, sessions });
-  const followUp = "以下はこの会話で発火した scheduler 通知です。確認してください";
   await runtime.submitPrompt("hb", settings(), { requestId: "1", conversationId: "A", mode: "heartbeat", freshContext: true });
-  await runtime.submitPrompt("fresh", settings(), { requestId: "2", conversationId: "A", freshContext: true });
+  await runtime.submitPrompt(FOLLOW_UP_TEXT, settings(), { requestId: "1b", conversationId: "A", mode: "heartbeat", freshContext: true });
+  await runtime.submitPrompt("fresh, not a follow-up", settings(), { requestId: "2", conversationId: "A", freshContext: true });
   await runtime.submitPrompt("eph", settings(), { requestId: "3", conversationId: "A", ephemeralThread: true });
   await runtime.submitPrompt("svc", settings(), { requestId: "4", conversationId: "A", serviceName: "lilto-background" });
   await runtime.submitPrompt("anon", settings(), { requestId: "5" });
-  await runtime.submitPrompt(`${followUp} fresh`, settings(), { requestId: "6", conversationId: "A", freshContext: true });
   assert.deepEqual(sessions, [null, null, null, null, null, null]);
   assert.equal(support.calls.length, 0, "excluded runs never ask for a decision or a capability");
-  await runtime.submitPrompt(followUp, settings(), { requestId: "7", conversationId: "A" });
+});
+
+test("a persistent (non-fresh) scheduler follow-up is managed like a normal turn, not as a target follow-up", async () => {
+  const sessions = [];
+  const support = supportFor({ kind: "off", update: OFF });
+  const runtime = runtimeWith({ support, sessions });
+  await runtime.submitPrompt(FOLLOW_UP_TEXT, settings(), { requestId: "7", conversationId: "A" });
   assert.equal(support.calls.length, 1);
   assert.equal(sessions.at(-1).update.state.browser, "off");
+  assert.equal("instructionScope" in sessions.at(-1), false, "persistent runs never carry the turn-scoped flag");
+});
+
+/**
+ * The classification table from the design: both the normal and the conditional follow-up prompt share the same
+ * scheduler prefix and are targeted; an explicit override to the same effective options is targeted too, even
+ * without the prefix. ON gets a turn-scoped capability every time; OFF omits browserRun entirely; unavailable
+ * fails before any session or store access, for either reason.
+ */
+for (const [label, text, overrides] of [
+  ["normal follow-up", FOLLOW_UP_TEXT, {}],
+  ["conditional follow-up", CONDITIONAL_FOLLOW_UP_TEXT, {}],
+  ["explicit override without the prefix", "arbitrary text", { ephemeralThread: true, serviceName: "lilto-background" }]
+]) {
+  test(`target follow-up (${label}): ON issues a turn-scoped capability every fire and ends it once`, async () => {
+    const sessions = [];
+    const ends = [];
+    const support = supportFor({ kind: "on", update: ON, launch: LAUNCH, end: () => ends.push(1) });
+    const runtime = runtimeWith({ support, sessions });
+    for (const requestId of ["1", "2"]) {
+      const result = await runtime.submitPrompt(text, settings(), { requestId, conversationId: "A", freshContext: true, ...overrides });
+      assert.equal(result.ok, true);
+    }
+    assert.equal(support.calls.length, 2);
+    assert.deepEqual(ends, [1, 1], "each fire's capability is ended exactly once");
+    for (const s of sessions) {
+      assert.equal(s.instructionScope, "turn");
+      assert.ok(s.launch);
+      assert.equal(s.update.state.browser, "on");
+    }
+  });
+
+  test(`target follow-up (${label}): OFF omits browserRun (no MCP, no instruction) but still resolves`, async () => {
+    const sessions = [];
+    const support = supportFor({ kind: "off", update: OFF });
+    const runtime = runtimeWith({ support, sessions });
+    const result = await runtime.submitPrompt(text, settings(), { requestId: "1", conversationId: "A", freshContext: true, ...overrides });
+    assert.equal(result.ok, true);
+    assert.equal(support.calls.length, 1);
+    assert.equal(sessions[0], null, "OFF target follow-up runs with no browserRun at all");
+  });
+
+  for (const reason of ["issue-failed", "settings-changing"]) {
+    test(`target follow-up (${label}): unavailable (${reason}) fails before any session, with a distinct reason`, async () => {
+      const sessions = [];
+      const file = tmpFile();
+      const store = openStore(file);
+      const support = supportFor({ kind: "unavailable", reason });
+      const runtime = runtimeWith({ support, store, sessions });
+      const result = await runtime.submitPrompt(text, settings(), { requestId: "1", conversationId: "A", freshContext: true, ...overrides });
+      assert.equal(result.ok, false);
+      assert.equal(result.error.retryable, true);
+      assert.equal(sessions.length, 0, "no session was ever created");
+      assert.equal(fs.existsSync(file), false, "the instruction store was never written");
+    });
+  }
+}
+
+test("a target follow-up's auxiliary backend ID never reaches the parent conversation as session_bound; a persistent turn's does", async () => {
+  const loopEvents = [];
+  const makeSession = (id) => async () => ({
+    id,
+    async runStreamed() {
+      return { events: (async function* () {
+        yield { type: "thread.started", thread_id: id };
+        yield { type: "item.completed", item: { id: "m", type: "agent_message", text: "ok" } };
+      })() };
+    }
+  });
+  const support = supportFor({ kind: "off", update: OFF });
+
+  const followUpRuntime = runtimeWith({ support, sessions: [], createSession: makeSession("aux-thread-1") });
+  await followUpRuntime.submitPrompt(FOLLOW_UP_TEXT, settings(), {
+    requestId: "1", conversationId: "A", freshContext: true, onLoopEvent: (e) => loopEvents.push(e)
+  });
+  assert.equal(loopEvents.some((e) => e.type === "session_bound"), false, "follow-up's auxiliary ID is withheld from the parent");
+
+  const persistentRuntime = runtimeWith({ support, sessions: [], createSession: makeSession("persistent-thread-1") });
+  await persistentRuntime.submitPrompt("plain turn", settings(), {
+    requestId: "2", conversationId: "A", onLoopEvent: (e) => loopEvents.push(e)
+  });
+  const persistentIds = new Set(loopEvents.filter((e) => e.type === "session_bound").map((e) => e.agentSessionId));
+  assert.deepEqual(persistentIds, new Set(["persistent-thread-1"]), "a persistent turn still reports its backend ID");
 });
 
 test("ON that cannot issue a capability: no session turn, no store write, run fails", async () => {

@@ -413,8 +413,11 @@ export async function createCodexThreadFromAppServer(options: {
       });
 
       const browserRun = runOptions?.browserRun;
+      // A turn-scoped capability (one-shot auxiliary thread) never touches the persistent instruction store: no
+      // claim, no begin/confirm/markUnknown, no compaction-interrupt counter. The update is always sent.
+      const turnScoped = browserRun?.instructionScope === "turn";
       const store = options.instructionStore;
-      if (browserRun && !store) throw new Error("browser instruction store is not configured");
+      if (browserRun && !turnScoped && !store) throw new Error("browser instruction store is not configured");
 
       let activeThreadId = currentThreadId;
       let activeTurnId: string | null = null;
@@ -481,27 +484,36 @@ export async function createCodexThreadFromAppServer(options: {
       };
       try {
         // A known thread is claimed before anything touches it (resume included); a new one right after thread/start.
-        if (browserRun && store && activeThreadId) claimThread(activeThreadId);
+        if (browserRun && store && !turnScoped && activeThreadId) claimThread(activeThreadId);
         await client.start();
 
         // Compaction drops lilto's browser state from the model input. React the moment the notification is parsed
         // (not when the consumer pulls it) so the turn stops before it continues without the state.
-        if (browserRun && store) {
+        if (browserRun && (turnScoped || store)) {
           stopListening = client.onNotification((message) => {
             const params = message.params as { threadId?: unknown; item?: { type?: unknown } } | null;
             if (message.method === "item/started" && params?.item?.type === "userMessage" && params.threadId === activeThreadId) userMessageSeen = true;
             const compaction = readCompactionItem(message.method, message.params);
             if (!compaction || compaction.phase !== "started" || compaction.item.threadId !== activeThreadId) return;
             compactionSeen = true;
+            if (turnScoped) {
+              // A one-shot turn always carries the update in its own input: a pre-turn compaction is harmless.
+              // A post-input compaction can drop it, so interrupt once; there is no persistent counter and no
+              // retry (the next scheduler fire starts an unrelated thread), so there is nothing else to drive.
+              if (!userMessageSeen || interruptedForCompaction) return;
+              interruptedForCompaction = true;
+              interruptTurn(compaction.item.turnId);
+              return;
+            }
             // A compaction that precedes this turn's own user message ("pre-turn") is followed by this turn's input,
             // additionalContext included: an update sent with this turn survives it. Everything else loses the state.
             if (!userMessageSeen && attempt?.sendUpdate) return;
             // Stopping at the START discards that compaction, and the thread's token estimate only refreshes after a
             // normal model response. So a second stop on the same still-oversized thread would loop forever: after one
             // stop, the retry turn lets the compaction run (it still sends the update and is never confirmed).
-            if (interruptedForCompaction || store.getCompactionInterrupts(instructionNamespace, compaction.item.threadId) > 0) return;
+            if (interruptedForCompaction || store!.getCompactionInterrupts(instructionNamespace, compaction.item.threadId) > 0) return;
             interruptedForCompaction = true;
-            store.setCompactionInterrupts(instructionNamespace, compaction.item.threadId, 1);
+            store!.setCompactionInterrupts(instructionNamespace, compaction.item.threadId, 1);
             interruptTurn(compaction.item.turnId);
           });
         }
@@ -534,7 +546,7 @@ export async function createCodexThreadFromAppServer(options: {
           throw new Error("codex app-server did not return a thread id");
         }
 
-        if (browserRun && store) {
+        if (browserRun && store && !turnScoped) {
           if (!releaseThread) claimThread(activeThreadId);
           // Persisted before the turn is issued; a failure here means no turn at all.
           attempt = await store.begin(instructionNamespace, activeThreadId, browserRun.update.state);
@@ -548,7 +560,7 @@ export async function createCodexThreadFromAppServer(options: {
           sandboxPolicy,
           ...(options.model?.id ? { model: options.model.id } : {}),
           ...(runConfig ? { config: runConfig } : {}),
-          ...(attempt?.sendUpdate && browserRun
+          ...((turnScoped || attempt?.sendUpdate) && browserRun
             ? { additionalContext: { [BROWSER_INSTRUCTION_CONTEXT_KEY]: { kind: "application", value: browserRun.update.text } } }
             : {})
         });
@@ -602,7 +614,9 @@ export async function createCodexThreadFromAppServer(options: {
                   await settleUnknown();
                 }
               }
-              if (interruptedForCompaction && status === "interrupted") {
+              // Turn-scoped: the interrupt is a best-effort race against the model, so even a "completed" status
+              // (the interrupt lost the race) must still be reported as a failed fire, never a silent success.
+              if (interruptedForCompaction && (status === "interrupted" || turnScoped)) {
                 yield { type: "turn.failed", error: { message: BROWSER_COMPACTION_STOP_MESSAGE } };
                 return;
               }
@@ -958,11 +972,15 @@ export class AgentRuntime {
     let browserRunEnd = null as (() => void) | null; // assigned from a closure below
     try {
       // Classify by the effective options (after auxiliary-thread resolution), not by what hooks happened to omit.
-      const browserManaged = Boolean(this.browserSupport && hooks?.conversationId && hooks.mode !== "heartbeat" && !hooks.freshContext
-        && options.ephemeralThread !== true && options.serviceName !== AUXILIARY_THREAD_SERVICE_NAME);
+      const isPersistentManaged = Boolean(hooks?.conversationId) && hooks?.mode !== "heartbeat" && !hooks?.freshContext
+        && options.ephemeralThread !== true && options.serviceName !== AUXILIARY_THREAD_SERVICE_NAME;
+      // A targeted scheduler follow-up: fresh backend thread, auxiliary service, never Heartbeat.
+      const isTargetFollowUp = Boolean(hooks?.conversationId) && hooks?.mode !== "heartbeat" && hooks?.freshContext === true
+        && options.ephemeralThread === true && options.serviceName === AUXILIARY_THREAD_SERVICE_NAME;
+      const browserManaged = Boolean(this.browserSupport) && (isPersistentManaged || isTargetFollowUp);
       let browserRun: BrowserRunOptions | undefined;
       let browserRevision = 0;
-      const resolveBrowserRun = (): BrowserRunOptions => {
+      const resolveBrowserRun = (): BrowserRunOptions | undefined => {
         const support = this.browserSupport!;
         browserRevision = support.policyRevision();
         const decision = support.resolve({ conversationId: hooks!.conversationId!, requestId: hooks!.requestId });
@@ -972,8 +990,17 @@ export class AgentRuntime {
             ? "ブラウザ設定を適用中のため、実行を開始できませんでした。少し待ってから再送信してください。"
             : "埋め込みブラウザ連携が有効ですが、利用できる状態ではありません。連携の起動に失敗した可能性があります。設定を確認して再送信してください。");
         }
+        // A target follow-up with no capability gets no browserRun at all: no MCP, no instruction, no store touch.
+        if (isTargetFollowUp && decision.kind === "off") {
+          browserRunEnd = null;
+          return undefined;
+        }
         browserRunEnd = decision.kind === "on" ? decision.end : null;
-        return { update: decision.update, ...(decision.kind === "on" ? { launch: decision.launch } : {}) };
+        return {
+          update: decision.update,
+          ...(decision.kind === "on" ? { launch: decision.launch } : {}),
+          ...(isTargetFollowUp ? { instructionScope: "turn" as const } : {})
+        };
       };
       if (browserManaged) browserRun = resolveBrowserRun();
       const session = await this.ensureSession({
@@ -982,7 +1009,7 @@ export class AgentRuntime {
         threadOptions: buildSessionThreadOptions(providerSettings, this.platform)
       });
       if (abortController.signal.aborted) throw new Error("中断しました");
-      if (session.thread.id && hooks?.onLoopEvent) {
+      if (session.thread.id && hooks?.onLoopEvent && !isTargetFollowUp) {
         hooks.onLoopEvent({
           type: "session_bound",
           requestId: hooks.requestId,
@@ -992,8 +1019,10 @@ export class AgentRuntime {
       }
 
       const prompt = hooks?.mode === "heartbeat" ? text : augmentPromptForScheduler(text);
-      // A setting that changed while this run was preparing invalidates the snapshot: prepare again.
-      if (browserRun && this.browserSupport!.policyRevision() !== browserRevision) {
+      // A setting that changed while this run was preparing invalidates the snapshot: prepare again. Checked by
+      // whether this run is a browser-managed target at all, not by whether a capability happens to be held (an
+      // OFF target follow-up has no browserRun to compare, but a revision change may now make it ON).
+      if (browserManaged && this.browserSupport!.policyRevision() !== browserRevision) {
         browserRunEnd?.();
         browserRunEnd = null;
         browserRun = resolveBrowserRun();
@@ -1012,6 +1041,7 @@ export class AgentRuntime {
         textOutput: "",
         thinkingActive: new Set<string>()
       };
+      const processingHooks = hooks ? { ...hooks, suppressSessionBoundNotification: isTargetFollowUp } : hooks;
 
       for await (const event of streamed.events) {
         if (event.type === "turn.failed") {
@@ -1020,7 +1050,7 @@ export class AgentRuntime {
         if (event.type === "error") {
           throw new Error((event as { message: string }).message);
         }
-        const next = processThreadEvent(event, state, hooks, this.logger, this.conversationThreads);
+        const next = processThreadEvent(event, state, processingHooks, this.logger, this.conversationThreads);
         if (next.fatalError) {
           throw new Error(next.fatalError);
         }
