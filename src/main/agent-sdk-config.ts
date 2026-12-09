@@ -222,6 +222,34 @@ export function browserInstructionStatesEqual(a: BrowserInstructionState, b: Bro
   return a.browser === b.browser && a.evaluate === b.evaluate && a.instructionDigest === b.instructionDigest;
 }
 
+/** Key of the turn/start additionalContext entry that carries lilto's choice-button guidance (Issue #58). */
+export const CHOICE_GUIDANCE_CONTEXT_KEY = "lilto_choice_guidance";
+
+/**
+ * Short, state-independent instruction for the choice-buttons feature. Unlike the browser state
+ * update, this is the same text on every persistent dialog turn: there is no digest/pending
+ * lifecycle to track for it.
+ */
+export const CHOICE_GUIDANCE_TEXT = [
+  "[Lilto choice buttons]",
+  "対話の最終返信で、次の行動が利用者の選択に実際に依存し、短い回答を複数提示できるときに使う。",
+  "本文で一つだけ質問し、末尾に ```lilto-choices フェンスと 2〜4 個の短い回答文の JSON 配列を置く。各 40 文字以内、改行と重複なし。自由入力も受け付ける。",
+  "通常の報告、無人実行、ツールの許可要求には使わない。ラベルはユーザーが送る一人称または命令形の文言にする。質問ごとに機械的に出す指示や、選択前に追加作業を始める指示は入れない。"
+].join("\n");
+
+/**
+ * Merges the choice-guidance text into `config.developer_instructions` for the pure-SDK path
+ * (which has no additionalContext). Appends to, never replaces, an existing instructions string.
+ */
+export function withChoiceGuidanceDeveloperInstructions(config: CodexConfig | undefined, enabled: boolean): CodexConfig | undefined {
+  if (!enabled) {
+    return config;
+  }
+  const existing = typeof config?.developer_instructions === "string" ? config.developer_instructions : "";
+  const merged = existing ? `${existing}\n\n${CHOICE_GUIDANCE_TEXT}` : CHOICE_GUIDANCE_TEXT;
+  return mergeCodexConfig(config, { developer_instructions: merged });
+}
+
 export type BrowserMcpLaunch = { command: string; args: string[]; env: Record<string, string> };
 
 /** Merge the run-scoped browser MCP server into a Codex config. Absent launch = key absent. */
