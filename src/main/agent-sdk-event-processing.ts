@@ -171,6 +171,8 @@ export type ThreadProcessingHooks = {
   conversationId?: string;
   freshContext?: boolean;
   onLoopEvent?: (event: AgentLoopEvent) => void;
+  /** True for a targeted scheduler follow-up: its auxiliary backend ID must never reach the parent conversation. */
+  suppressSessionBoundNotification?: boolean;
 };
 
 export function processThreadEvent(
@@ -185,12 +187,14 @@ export function processThreadEvent(
     if (hooks?.conversationId && !hooks.freshContext) {
       conversationThreads.set(hooks.conversationId, started.thread_id);
     }
-    hooks?.onLoopEvent?.({
-      type: "session_bound",
-      requestId: state.requestId,
-      conversationId: hooks?.conversationId,
-      agentSessionId: started.thread_id
-    });
+    if (!hooks?.suppressSessionBoundNotification) {
+      hooks?.onLoopEvent?.({
+        type: "session_bound",
+        requestId: state.requestId,
+        conversationId: hooks?.conversationId,
+        agentSessionId: started.thread_id
+      });
+    }
     return { textOutput: state.textOutput };
   }
 

@@ -972,11 +972,15 @@ export class AgentRuntime {
     let browserRunEnd = null as (() => void) | null; // assigned from a closure below
     try {
       // Classify by the effective options (after auxiliary-thread resolution), not by what hooks happened to omit.
-      const browserManaged = Boolean(this.browserSupport && hooks?.conversationId && hooks.mode !== "heartbeat" && !hooks.freshContext
-        && options.ephemeralThread !== true && options.serviceName !== AUXILIARY_THREAD_SERVICE_NAME);
+      const isPersistentManaged = Boolean(hooks?.conversationId) && hooks?.mode !== "heartbeat" && !hooks?.freshContext
+        && options.ephemeralThread !== true && options.serviceName !== AUXILIARY_THREAD_SERVICE_NAME;
+      // A targeted scheduler follow-up: fresh backend thread, auxiliary service, never Heartbeat.
+      const isTargetFollowUp = Boolean(hooks?.conversationId) && hooks?.mode !== "heartbeat" && hooks?.freshContext === true
+        && options.ephemeralThread === true && options.serviceName === AUXILIARY_THREAD_SERVICE_NAME;
+      const browserManaged = Boolean(this.browserSupport) && (isPersistentManaged || isTargetFollowUp);
       let browserRun: BrowserRunOptions | undefined;
       let browserRevision = 0;
-      const resolveBrowserRun = (): BrowserRunOptions => {
+      const resolveBrowserRun = (): BrowserRunOptions | undefined => {
         const support = this.browserSupport!;
         browserRevision = support.policyRevision();
         const decision = support.resolve({ conversationId: hooks!.conversationId!, requestId: hooks!.requestId });
@@ -986,8 +990,17 @@ export class AgentRuntime {
             ? "ブラウザ設定を適用中のため、実行を開始できませんでした。少し待ってから再送信してください。"
             : "埋め込みブラウザ連携が有効ですが、利用できる状態ではありません。連携の起動に失敗した可能性があります。設定を確認して再送信してください。");
         }
+        // A target follow-up with no capability gets no browserRun at all: no MCP, no instruction, no store touch.
+        if (isTargetFollowUp && decision.kind === "off") {
+          browserRunEnd = null;
+          return undefined;
+        }
         browserRunEnd = decision.kind === "on" ? decision.end : null;
-        return { update: decision.update, ...(decision.kind === "on" ? { launch: decision.launch } : {}) };
+        return {
+          update: decision.update,
+          ...(decision.kind === "on" ? { launch: decision.launch } : {}),
+          ...(isTargetFollowUp ? { instructionScope: "turn" as const } : {})
+        };
       };
       if (browserManaged) browserRun = resolveBrowserRun();
       const session = await this.ensureSession({
@@ -996,7 +1009,7 @@ export class AgentRuntime {
         threadOptions: buildSessionThreadOptions(providerSettings, this.platform)
       });
       if (abortController.signal.aborted) throw new Error("中断しました");
-      if (session.thread.id && hooks?.onLoopEvent) {
+      if (session.thread.id && hooks?.onLoopEvent && !isTargetFollowUp) {
         hooks.onLoopEvent({
           type: "session_bound",
           requestId: hooks.requestId,
@@ -1006,8 +1019,10 @@ export class AgentRuntime {
       }
 
       const prompt = hooks?.mode === "heartbeat" ? text : augmentPromptForScheduler(text);
-      // A setting that changed while this run was preparing invalidates the snapshot: prepare again.
-      if (browserRun && this.browserSupport!.policyRevision() !== browserRevision) {
+      // A setting that changed while this run was preparing invalidates the snapshot: prepare again. Checked by
+      // whether this run is a browser-managed target at all, not by whether a capability happens to be held (an
+      // OFF target follow-up has no browserRun to compare, but a revision change may now make it ON).
+      if (browserManaged && this.browserSupport!.policyRevision() !== browserRevision) {
         browserRunEnd?.();
         browserRunEnd = null;
         browserRun = resolveBrowserRun();
@@ -1026,6 +1041,7 @@ export class AgentRuntime {
         textOutput: "",
         thinkingActive: new Set<string>()
       };
+      const processingHooks = hooks ? { ...hooks, suppressSessionBoundNotification: isTargetFollowUp } : hooks;
 
       for await (const event of streamed.events) {
         if (event.type === "turn.failed") {
@@ -1034,7 +1050,7 @@ export class AgentRuntime {
         if (event.type === "error") {
           throw new Error((event as { message: string }).message);
         }
-        const next = processThreadEvent(event, state, hooks, this.logger, this.conversationThreads);
+        const next = processThreadEvent(event, state, processingHooks, this.logger, this.conversationThreads);
         if (next.fatalError) {
           throw new Error(next.fatalError);
         }
