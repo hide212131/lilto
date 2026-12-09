@@ -1,5 +1,17 @@
 # Lessons
 
+## 2026-12-09 When npm run e2e:electron fails, reproduce on the unmodified baseline before treating it as a regression
+
+| Change | Mistake/Context | Rule to repeat |
+|---|---|---|
+| Issue #57（cron 発火の scheduler follow-up で組み込みブラウザのターン限り capability を使えるようにする）の最終 GUI 回帰で `npm run e2e:electron` が dictation ステータス待ちでタイムアウトした。一見、自分の `agent-sdk.ts` の分類・App Server アダプタ変更が原因に見えた。 | 変更ファイル（agent-sdk.ts 等）を `git stash` でいったん外し、同じコマンドを未変更のベースライン（5bc676d）で実行したところ、同じ場所で同じタイムアウトが発生した。マイク/音声入力の OS 権限など、このローカル環境固有の既存ギャップで、ブラウザ機能の変更とは無関係だった。 | GUI E2E が失敗したら、まず `git stash push -u -- <変更ファイル>` でベースラインに戻し、同じスクリプトを再実行して同じ失敗が出るか確認する。同じ失敗が出れば「既存の環境ギャップ」として報告し、変更のせいにしない。再現しなければ本当の回帰として調査する。 |
+
+## 2026-12-09 "ターン限りの指示スコープ" を導入するときは、既存の永続ストア分岐をコピーせず、1つの `turnScoped` フラグで全分岐を無効化する
+
+| Change | Mistake/Context | Rule to repeat |
+|---|---|---|
+| 同 Issue で、cron の scheduler follow-up 用に新規補助スレッドへブラウザ指示を送る際、永続会話と同じ `BrowserInstructionStateStore`（claim/begin/confirm/markUnknown、圧縮回数の Map）を使うと、補助スレッドのレコードが蓄積し、誰も削除しない。 | 最初はストア呼び出し一つずつに `if (store)` を足すだけで済ませたくなったが、それでは「ストア未設定なら動かない」経路（型チェック `if (browserRun && !store) throw`）まで含めて全部個別に直す必要があり、漏れが出やすい。 | `BrowserRunOptions` に `instructionScope: "turn"` のような明示フラグを持たせ、アダプタ内で `const turnScoped = browserRun?.instructionScope === "turn"` を一度だけ計算し、以降の「ストアが要るか」「additionalContext を無条件に送るか」「圧縮時に store のグローバル回数カウンタを見るか」をすべて同じフラグで分岐する。永続スレッド向けの既存ロジックは変更せず、`turnScoped` 分岐だけを追加する形にすると、既存テストを壊さずに新スコープを追加できる。 |
+
 ## 2026-11-30 Share mutable per-job state behind a per-job async lock so a rebind-style command can safely touch a running timer/cron job
 
 | Change | Mistake/Context | Rule to repeat |
