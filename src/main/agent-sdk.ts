@@ -413,8 +413,11 @@ export async function createCodexThreadFromAppServer(options: {
       });
 
       const browserRun = runOptions?.browserRun;
+      // A turn-scoped capability (one-shot auxiliary thread) never touches the persistent instruction store: no
+      // claim, no begin/confirm/markUnknown, no compaction-interrupt counter. The update is always sent.
+      const turnScoped = browserRun?.instructionScope === "turn";
       const store = options.instructionStore;
-      if (browserRun && !store) throw new Error("browser instruction store is not configured");
+      if (browserRun && !turnScoped && !store) throw new Error("browser instruction store is not configured");
 
       let activeThreadId = currentThreadId;
       let activeTurnId: string | null = null;
@@ -481,27 +484,36 @@ export async function createCodexThreadFromAppServer(options: {
       };
       try {
         // A known thread is claimed before anything touches it (resume included); a new one right after thread/start.
-        if (browserRun && store && activeThreadId) claimThread(activeThreadId);
+        if (browserRun && store && !turnScoped && activeThreadId) claimThread(activeThreadId);
         await client.start();
 
         // Compaction drops lilto's browser state from the model input. React the moment the notification is parsed
         // (not when the consumer pulls it) so the turn stops before it continues without the state.
-        if (browserRun && store) {
+        if (browserRun && (turnScoped || store)) {
           stopListening = client.onNotification((message) => {
             const params = message.params as { threadId?: unknown; item?: { type?: unknown } } | null;
             if (message.method === "item/started" && params?.item?.type === "userMessage" && params.threadId === activeThreadId) userMessageSeen = true;
             const compaction = readCompactionItem(message.method, message.params);
             if (!compaction || compaction.phase !== "started" || compaction.item.threadId !== activeThreadId) return;
             compactionSeen = true;
+            if (turnScoped) {
+              // A one-shot turn always carries the update in its own input: a pre-turn compaction is harmless.
+              // A post-input compaction can drop it, so interrupt once; there is no persistent counter and no
+              // retry (the next scheduler fire starts an unrelated thread), so there is nothing else to drive.
+              if (!userMessageSeen || interruptedForCompaction) return;
+              interruptedForCompaction = true;
+              interruptTurn(compaction.item.turnId);
+              return;
+            }
             // A compaction that precedes this turn's own user message ("pre-turn") is followed by this turn's input,
             // additionalContext included: an update sent with this turn survives it. Everything else loses the state.
             if (!userMessageSeen && attempt?.sendUpdate) return;
             // Stopping at the START discards that compaction, and the thread's token estimate only refreshes after a
             // normal model response. So a second stop on the same still-oversized thread would loop forever: after one
             // stop, the retry turn lets the compaction run (it still sends the update and is never confirmed).
-            if (interruptedForCompaction || store.getCompactionInterrupts(instructionNamespace, compaction.item.threadId) > 0) return;
+            if (interruptedForCompaction || store!.getCompactionInterrupts(instructionNamespace, compaction.item.threadId) > 0) return;
             interruptedForCompaction = true;
-            store.setCompactionInterrupts(instructionNamespace, compaction.item.threadId, 1);
+            store!.setCompactionInterrupts(instructionNamespace, compaction.item.threadId, 1);
             interruptTurn(compaction.item.turnId);
           });
         }
@@ -534,7 +546,7 @@ export async function createCodexThreadFromAppServer(options: {
           throw new Error("codex app-server did not return a thread id");
         }
 
-        if (browserRun && store) {
+        if (browserRun && store && !turnScoped) {
           if (!releaseThread) claimThread(activeThreadId);
           // Persisted before the turn is issued; a failure here means no turn at all.
           attempt = await store.begin(instructionNamespace, activeThreadId, browserRun.update.state);
@@ -548,7 +560,7 @@ export async function createCodexThreadFromAppServer(options: {
           sandboxPolicy,
           ...(options.model?.id ? { model: options.model.id } : {}),
           ...(runConfig ? { config: runConfig } : {}),
-          ...(attempt?.sendUpdate && browserRun
+          ...((turnScoped || attempt?.sendUpdate) && browserRun
             ? { additionalContext: { [BROWSER_INSTRUCTION_CONTEXT_KEY]: { kind: "application", value: browserRun.update.text } } }
             : {})
         });
@@ -602,7 +614,9 @@ export async function createCodexThreadFromAppServer(options: {
                   await settleUnknown();
                 }
               }
-              if (interruptedForCompaction && status === "interrupted") {
+              // Turn-scoped: the interrupt is a best-effort race against the model, so even a "completed" status
+              // (the interrupt lost the race) must still be reported as a failed fire, never a silent success.
+              if (interruptedForCompaction && (status === "interrupted" || turnScoped)) {
                 yield { type: "turn.failed", error: { message: BROWSER_COMPACTION_STOP_MESSAGE } };
                 return;
               }
