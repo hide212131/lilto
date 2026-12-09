@@ -1,5 +1,11 @@
 # Lessons
 
+## 2026-12-09 A pre-existing E2E environment gap can be bypassed locally (temporarily) to still verify a late-in-script new scenario
+
+| Change | Mistake/Context | Rule to repeat |
+|---|---|---|
+| Issue #58（選択肢ボタン）の最終 E2E シナリオは `npm run e2e:electron` のかなり後半（scheduler 検証の後）に追加した。このマシンでは dictation ステータス待ちが既知の環境ギャップでタイムアウトするため、スクリプトはその時点で止まり、後半に追加した選択肢ボタンのシナリオまで到達できなかった。 | 「到達できないので未確認のまま報告する」で済ませず、該当ブロックを `if (!process.env.LILTO_E2E_SKIP_DICTATION) { ... }` で一時的にスキップ可能にし、`LILTO_E2E_SKIP_DICTATION=1 npm run e2e:electron` で実行して新シナリオを実際に通した。確認後、このガードは `cp` で元のファイルに戻し、恒久的な変更には残さなかった（恒久化すると「未解決の環境ギャップを隠すフラグ」が本体に残ってしまう）。 | 既知の環境ギャップが原因で新シナリオまで到達できない場合、諦めて未確認と報告する前に、ギャップ箇所だけを一時的にバイパスして新シナリオを実行できないか試す。バイパスは実行後に必ず元に戻し、コミットには含めない。スクリプト本体に恒久的なスキップフラグを残さない。 |
+
 ## 2026-12-09 When npm run e2e:electron fails, reproduce on the unmodified baseline before treating it as a regression
 
 | Change | Mistake/Context | Rule to repeat |
