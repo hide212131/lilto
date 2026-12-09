@@ -146,3 +146,22 @@ test("履歴では内部用scheduler英文をユーザー発言から取り除�
     { role: "user", text: originalPrompt }
   ]);
 });
+
+test("a live message's pending/selecting/selected choiceButtons state survives the hydrated merge", () => {
+  const hydrated = conversation();
+  const liveAnswer = {
+    ...hydrated[1],
+    choiceButtons: { displayText: "回答1", choices: ["a", "b"], state: "selected", selectedChoiceIndex: 0 }
+  };
+  const merged = mergeSessionMessages(hydrated, [liveAnswer]);
+  assert.deepEqual(merged[1].choiceButtons, liveAnswer.choiceButtons);
+});
+
+test("a read-only (no state) choiceButtons on a local message does not override the hydrated row", () => {
+  const hydrated = [
+    { ...conversation()[1], choiceButtons: { displayText: "回答1", choices: ["a", "b"] } }
+  ];
+  const localReadOnly = [{ ...hydrated[0] }];
+  const merged = mergeSessionMessages(hydrated, localReadOnly);
+  assert.deepEqual(merged[0].choiceButtons, hydrated[0].choiceButtons);
+});

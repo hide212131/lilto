@@ -2,9 +2,10 @@ import { buildPromptInput, type PromptImage } from "../shared/prompt-images";
 import http from "node:http";
 import path from "node:path";
 import { createLogger, type Logger } from "./logger";
-import { buildCustomModel, buildOauthModel, buildSessionThreadOptions, isLocalOllamaUrl, mergeCodexConfig, withBrowserMcpConfig, BROWSER_INSTRUCTION_CONTEXT_KEY, augmentPromptForScheduler, SCHEDULER_FOLLOW_UP_PROMPT_PREFIX, AUXILIARY_THREAD_SERVICE_NAME } from "./agent-sdk-config";
+import { buildCustomModel, buildOauthModel, buildSessionThreadOptions, isLocalOllamaUrl, mergeCodexConfig, withBrowserMcpConfig, withChoiceGuidanceDeveloperInstructions, BROWSER_INSTRUCTION_CONTEXT_KEY, CHOICE_GUIDANCE_CONTEXT_KEY, CHOICE_GUIDANCE_TEXT, augmentPromptForScheduler, SCHEDULER_FOLLOW_UP_PROMPT_PREFIX, AUXILIARY_THREAD_SERVICE_NAME } from "./agent-sdk-config";
 import { standardizeExecutionError } from "./agent-sdk-errors";
-import { processThreadEvent, translateAppServerItem } from "./agent-sdk-event-processing";
+import { processThreadEvent, translateAppServerItem, pickFinalAnswerAgentMessage } from "./agent-sdk-event-processing";
+import { parseChoiceBlock } from "../shared/choice-block";
 import type { AgentResult, BrowserRunOptions, CodexConfig, RunStreamedOptions, RuntimeModel, SessionThreadOptions, Thread, ThreadEvent, ThreadItem } from "./agent-sdk-types";
 import type { BrowserRunSupport } from "./browser-run-support";
 import { BrowserInstructionStateStore, browserInstructionNamespace, type BrowserInstructionAttempt } from "./browser-instruction-state-store";
@@ -179,6 +180,8 @@ export async function createCodexThreadFromSdk(options: {
   serviceName?: string;
   environment?: Record<string, string>;
   instructionStore?: BrowserInstructionStateStore;
+  /** Persistent dialog turns only (Issue #58): merges the choice-buttons guidance into this run. */
+  choiceGuidance?: boolean;
 }, dependencies?: {
   /** Test seam: the App Server adapter that browser-managed runs are delegated to. */
   createAppServerThread?: typeof createCodexThreadFromAppServer;
@@ -269,7 +272,7 @@ export async function createCodexThreadFromSdk(options: {
     baseUrl: options.model?.baseUrl,
     env,
     codexPathOverride: packagedCodex?.command,
-    config: mergeCodexConfig(mcpConfig, options.config)
+    config: withChoiceGuidanceDeveloperInstructions(mergeCodexConfig(mcpConfig, options.config), options.choiceGuidance === true)
   });
   const threadOptions = {
     model: options.model?.id,
@@ -359,6 +362,8 @@ export async function createCodexThreadFromAppServer(options: {
   environment?: Record<string, string>;
   /** Required for runs that carry a browserRun context; owns the per-thread record of the announced state. */
   instructionStore?: BrowserInstructionStateStore;
+  /** Persistent dialog turns only (Issue #58): adds the choice-buttons guidance as additionalContext. */
+  choiceGuidance?: boolean;
 }): Promise<Thread> {
   const packagedCodex = resolvePackagedCodexBinary();
   const bridgeEnv = options.schedulerBridge
@@ -552,6 +557,13 @@ export async function createCodexThreadFromAppServer(options: {
           attempt = await store.begin(instructionNamespace, activeThreadId, browserRun.update.state);
         }
 
+        const additionalContext: Record<string, { kind: "application"; value: string }> = {};
+        if ((turnScoped || attempt?.sendUpdate) && browserRun) {
+          additionalContext[BROWSER_INSTRUCTION_CONTEXT_KEY] = { kind: "application", value: browserRun.update.text };
+        }
+        if (options.choiceGuidance) {
+          additionalContext[CHOICE_GUIDANCE_CONTEXT_KEY] = { kind: "application", value: CHOICE_GUIDANCE_TEXT };
+        }
         turnResult = await client.request<{ turn?: { id?: string | null } }>("turn/start", {
           threadId: activeThreadId,
           input: buildPromptInput(input, runOptions?.images),
@@ -560,9 +572,7 @@ export async function createCodexThreadFromAppServer(options: {
           sandboxPolicy,
           ...(options.model?.id ? { model: options.model.id } : {}),
           ...(runConfig ? { config: runConfig } : {}),
-          ...((turnScoped || attempt?.sendUpdate) && browserRun
-            ? { additionalContext: { [BROWSER_INSTRUCTION_CONTEXT_KEY]: { kind: "application", value: browserRun.update.text } } }
-            : {})
+          ...(Object.keys(additionalContext).length ? { additionalContext } : {})
         });
       } catch (error) {
         // The update may have reached the model even though the call failed: never fall back to "already sent".
@@ -720,6 +730,7 @@ export class AgentRuntime {
     serviceName?: string;
     environment?: Record<string, string>;
     instructionStore?: BrowserInstructionStateStore;
+    choiceGuidance?: boolean;
   }) => Promise<Thread>;
   private readonly instructionStore?: BrowserInstructionStateStore;
   private readonly authService: Pick<ClaudeAuthService, "getState" | "getApiKey">;
@@ -810,6 +821,7 @@ export class AgentRuntime {
       serviceName?: string;
       environment?: Record<string, string>;
       instructionStore?: BrowserInstructionStateStore;
+      choiceGuidance?: boolean;
     }) => Promise<Thread>;
     instructionStore?: BrowserInstructionStateStore;
     authService: Pick<ClaudeAuthService, "getState" | "getApiKey">;
@@ -889,6 +901,7 @@ export class AgentRuntime {
     ephemeralThread?: boolean;
     serviceName?: string;
     environment?: Record<string, string>;
+    choiceGuidance?: boolean;
     threadOptions: SessionThreadOptions;
   }): Promise<CodexSession> {
     const cwd = options.cwd ?? process.cwd();
@@ -905,7 +918,8 @@ export class AgentRuntime {
       config: options.threadOptions.config ?? null,
       cwd,
       freshContext: options.freshContext === true,
-      environment: options.environment
+      environment: options.environment,
+      choiceGuidance: options.choiceGuidance === true
     });
     if (!options.freshContext) {
       const existing = this.sessionCache.get(signature);
@@ -929,7 +943,8 @@ export class AgentRuntime {
       ephemeralThread: options.ephemeralThread,
       serviceName: options.serviceName,
       environment: options.environment,
-      instructionStore: this.instructionStore
+      instructionStore: this.instructionStore,
+      choiceGuidance: options.choiceGuidance
     });
     const session = { signature, thread };
     if (!options.freshContext) {
@@ -1006,6 +1021,7 @@ export class AgentRuntime {
       const session = await this.ensureSession({
         ...options,
         environment: getSessionProxyEnvironment(providerSettings),
+        choiceGuidance: isPersistentManaged,
         threadOptions: buildSessionThreadOptions(providerSettings, this.platform)
       });
       if (abortController.signal.aborted) throw new Error("中断しました");
@@ -1039,7 +1055,9 @@ export class AgentRuntime {
         conversationId: hooks?.conversationId,
         textByItemId: new Map<string, string>(),
         textOutput: "",
-        thinkingActive: new Set<string>()
+        thinkingActive: new Set<string>(),
+        agentMessagesById: new Map<string, { id: string; text: string; phase?: string }>(),
+        agentMessageOrder: [] as string[]
       };
       const processingHooks = hooks ? { ...hooks, suppressSessionBoundNotification: isTargetFollowUp } : hooks;
 
@@ -1059,6 +1077,19 @@ export class AgentRuntime {
 
       if (abortController.signal.aborted) throw new Error("中断しました");
       const output = state.textOutput.trim() ? state.textOutput : "エージェント応答は空でした。";
+      if (isPersistentManaged && session.thread.id) {
+        const finalAnswer = pickFinalAnswerAgentMessage(state);
+        const parsedChoices = finalAnswer ? parseChoiceBlock(finalAnswer.text) : null;
+        if (finalAnswer && parsedChoices) {
+          return {
+            ok: true,
+            text: output,
+            choices: parsedChoices.choices,
+            displayText: parsedChoices.displayText,
+            responseId: { conversationId: hooks?.conversationId, threadId: session.thread.id, itemId: finalAnswer.id }
+          };
+        }
+      }
       return { ok: true, text: output };
     } catch (error) {
       if (abortController.signal.aborted) {
@@ -1170,6 +1201,21 @@ export class AgentRuntime {
             return { ok: false, error: { code: "E2E_MOCK_FAILURE", message: "会話単位の失敗検証", details: null, retryable: true } };
           }
           const suffix = additions.length ? ` 追加指示: ${additions.join(" / ")}` : "";
+          if (text.startsWith("[E2E_MOCK_CHOICES]")) {
+            const finalText = `[E2E_MOCK_FINAL] 次に何をしますか？${suffix}\n\n\`\`\`lilto-choices\n["差分を確認する","テストを実行する","ここで終了する"]\n\`\`\``;
+            const isPersistentManagedMock = Boolean(hooks?.conversationId) && hooks?.mode !== "heartbeat" && !hooks?.freshContext;
+            const parsedChoices = isPersistentManagedMock ? parseChoiceBlock(finalText) : null;
+            if (parsedChoices) {
+              return {
+                ok: true,
+                text: finalText,
+                choices: parsedChoices.choices,
+                displayText: parsedChoices.displayText,
+                responseId: { conversationId: hooks?.conversationId, threadId: mockThread.id ?? "e2e-mock-session", itemId: "e2e-mock-final-answer" }
+              };
+            }
+            return { ok: true, text: finalText };
+          }
           return { ok: true, text: `[E2E_MOCK_FINAL] 要求「${text}」を処理し、複数コマンドを実行して回答しました。${suffix}` };
         } finally {
           if (conversationId && this.activeConversationRuns.get(conversationId) === activeRun) {

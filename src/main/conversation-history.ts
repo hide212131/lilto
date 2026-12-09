@@ -3,6 +3,7 @@ import path from "node:path";
 import type { HistoryPageRequest, HistoryPageInfo } from "../shared/conversation-history-window";
 
 import { stripSchedulerPromptGuidance } from "./agent-sdk-config";
+import { parseChoiceBlock } from "../shared/choice-block";
 import { CodexAppServerClient } from "./codex-app-server-client";
 import { resolveCodexProcessEnvironment, WINDOWS_POWERSHELL_PATHS } from "./codex-environment";
 import { resolvePackagedCodexBinary } from "./app-paths";
@@ -14,6 +15,8 @@ type ConversationMessage = {
   createdAt: number;
   role: "user" | "assistant" | "system" | "error";
   text: string;
+  /** Read-only choice buttons restored from history (Issue #58); never carries a `state`. */
+  choiceButtons?: { displayText: string; choices: string[] };
 };
 
 const AUXILIARY_THREAD_SERVICE_NAME = "lilto-background";
@@ -106,6 +109,7 @@ function parseMessagesFromTurns(
     );
     const turnCompletedAt = normalizeTimestamp(turnRecord.completedAt, turnTimestamp);
     const items = Array.isArray(turnRecord.items) ? turnRecord.items : [];
+    let lastAgentMessageIndex: number | null = null;
     for (const item of items) {
       if (!item || typeof item !== "object") {
         continue;
@@ -131,6 +135,7 @@ function parseMessagesFromTurns(
           const text = typeof record.text === "string" ? record.text : "";
           if (text) {
             messages.push({ id, createdAt: createdAtFor("assistant", text), role: "assistant", text });
+            lastAgentMessageIndex = messages.length - 1;
           }
           break;
         }
@@ -147,6 +152,13 @@ function parseMessagesFromTurns(
         }
         default:
           break;
+      }
+    }
+
+    if (lastAgentMessageIndex !== null) {
+      const parsed = parseChoiceBlock(messages[lastAgentMessageIndex].text);
+      if (parsed) {
+        messages[lastAgentMessageIndex] = { ...messages[lastAgentMessageIndex], choiceButtons: { displayText: parsed.displayText, choices: parsed.choices } };
       }
     }
 

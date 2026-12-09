@@ -113,7 +113,8 @@ export function translateAppServerItem(item: unknown): ThreadItem | null {
       return {
         id,
         type: "agent_message",
-        text: typeof record.text === "string" ? record.text : ""
+        text: typeof record.text === "string" ? record.text : "",
+        phase: typeof record.phase === "string" ? record.phase : undefined
       };
     case "reasoning":
       return {
@@ -164,6 +165,11 @@ export type ThreadProcessingState = {
   textByItemId: Map<string, string>;
   textOutput: string;
   thinkingActive: Set<string>;
+  /** Every agent_message item seen this turn, by id, in first-seen order. Used to pick the item a
+   *  completed turn's choice buttons (if any) belong to: the final_answer-phase one when phases are
+   *  provided, otherwise simply the last one. */
+  agentMessagesById: Map<string, { id: string; text: string; phase?: string }>;
+  agentMessageOrder: string[];
 };
 
 export type ThreadProcessingHooks = {
@@ -174,6 +180,24 @@ export type ThreadProcessingHooks = {
   /** True for a targeted scheduler follow-up: its auxiliary backend ID must never reach the parent conversation. */
   suppressSessionBoundNotification?: boolean;
 };
+
+/**
+ * The agent_message item a completed turn's choice buttons (if any) may attach to: the last
+ * final_answer-phase item when any item of this turn carried a phase, otherwise simply the last
+ * agent_message item seen (phase not provided by this server version).
+ */
+export function pickFinalAnswerAgentMessage(state: ThreadProcessingState): { id: string; text: string } | null {
+  const items = state.agentMessageOrder.map((id) => state.agentMessagesById.get(id)!);
+  if (items.length === 0) {
+    return null;
+  }
+  const phaseProvided = items.some((item) => item.phase !== undefined);
+  if (!phaseProvided) {
+    return items[items.length - 1];
+  }
+  const finalAnswers = items.filter((item) => item.phase === "final_answer");
+  return finalAnswers.length ? finalAnswers[finalAnswers.length - 1] : null;
+}
 
 export function processThreadEvent(
   event: ThreadEvent,
@@ -277,6 +301,10 @@ export function processThreadEvent(
       hooks?.onLoopEvent?.({ type: "text_delta", requestId: state.requestId, delta });
     }
     state.textByItemId.set(item.id, next);
+    if (!state.agentMessagesById.has(item.id)) {
+      state.agentMessageOrder.push(item.id);
+    }
+    state.agentMessagesById.set(item.id, { id: item.id, text: next, phase: typedItem.phase });
     return { textOutput: next || state.textOutput };
   }
 

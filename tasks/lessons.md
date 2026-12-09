@@ -1,5 +1,18 @@
 # Lessons
 
+## 2026-12-09 A "finally"-only state cleanup can leave a guard flag stuck true after the UI already shows the result — inject artificial latency to confirm a suspected race before touching the fix
+
+| Change | Mistake/Context | Rule to repeat |
+|---|---|---|
+| Fixed Issue #58 choice buttons: a click right after the final reply appeared was silently dropped by `_onChoiceSelected`'s `isSending` guard, with no error anywhere. | `_doSend` applied the final message/`choiceButtons` to `this.messages` (making buttons clickable) and only cleared `isSending`/`_conversationRuns` in a `finally` block reached after `await this._refreshConversation(...)` (a real IPC round trip) and `await this.updateComplete`. On a fast local machine that gap is sub-millisecond and never observed; on a slower CI runner it widens enough for a fast Playwright click to land inside it, hit the guard, and be dropped with zero observable error — exactly matching "click happened, nothing was sent, no exception." | When a UI guard flag (`isSending`, a busy map, etc.) is cleared only in a `finally` after some state has already been applied and rendered earlier in the same function, that gap is a real race, not a theoretical one — move the guard-clearing logic to run synchronously right after the state that makes the UI interactive is applied, and keep any slower background resync (history refetch, etc.) after it, non-blocking. |
+| Confirmed the theory before writing the fix, rather than reasoning from the diff alone. | Added a short-lived `LILTO_E2E_SIMULATE_CI_LATENCY` env-gated delay inside the suspected IPC handler (`conversations:read`) and a one-off debug log of `app.isSending`/`app._conversationRuns.keys()` at the exact moment of the Playwright click. This reproduced the CI failure locally on the first try (`isSending:true` at click time) and, after the fix, the same injected-latency run passed end-to-end. | To confirm a suspected "renderer looks done but internal state isn't yet" race, inject a deliberate artificial delay at the real bottleneck (an IPC handler, an async call) behind a throwaway env var, and log the exact state a guard checks at the exact moment the scenario interacts with the UI — don't rely on log inspection or code reading alone to call a race "confirmed." Remove the injected delay/log from the diff before committing; keep only diagnostics worth retaining permanently (e.g., dumping richer state on a timeout). |
+
+## 2026-12-09 A pre-existing E2E environment gap can be bypassed locally (temporarily) to still verify a late-in-script new scenario
+
+| Change | Mistake/Context | Rule to repeat |
+|---|---|---|
+| Issue #58（選択肢ボタン）の最終 E2E シナリオは `npm run e2e:electron` のかなり後半（scheduler 検証の後）に追加した。このマシンでは dictation ステータス待ちが既知の環境ギャップでタイムアウトするため、スクリプトはその時点で止まり、後半に追加した選択肢ボタンのシナリオまで到達できなかった。 | 「到達できないので未確認のまま報告する」で済ませず、該当ブロックを `if (!process.env.LILTO_E2E_SKIP_DICTATION) { ... }` で一時的にスキップ可能にし、`LILTO_E2E_SKIP_DICTATION=1 npm run e2e:electron` で実行して新シナリオを実際に通した。確認後、このガードは `cp` で元のファイルに戻し、恒久的な変更には残さなかった（恒久化すると「未解決の環境ギャップを隠すフラグ」が本体に残ってしまう）。 | 既知の環境ギャップが原因で新シナリオまで到達できない場合、諦めて未確認と報告する前に、ギャップ箇所だけを一時的にバイパスして新シナリオを実行できないか試す。バイパスは実行後に必ず元に戻し、コミットには含めない。スクリプト本体に恒久的なスキップフラグを残さない。 |
+
 ## 2026-12-09 When npm run e2e:electron fails, reproduce on the unmodified baseline before treating it as a regression
 
 | Change | Mistake/Context | Rule to repeat |

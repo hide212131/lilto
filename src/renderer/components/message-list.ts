@@ -468,6 +468,48 @@ export class LiltMessageList extends LitElement {
       width: fit-content;
       max-width: 100%;
     }
+    .choice-buttons {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 6px;
+      max-width: var(--message-bubble-max-width);
+    }
+    .choice-button {
+      min-height: 44px;
+      padding: 8px 16px;
+      border: 1px solid #d8c5b0;
+      border-radius: 10px;
+      background: #ffffff;
+      color: #1f2328;
+      font-size: 14px;
+      cursor: pointer;
+      transition: background 0.1s, opacity 0.1s;
+    }
+    .choice-button:hover:not(:disabled) {
+      background: #faf6f2;
+    }
+    .choice-button:focus-visible {
+      outline: 2px solid #2563eb;
+      outline-offset: 2px;
+    }
+    .choice-button:disabled {
+      cursor: default;
+      opacity: 0.6;
+    }
+    .choice-button-selected {
+      border-color: #2563eb;
+      background: #eff6ff;
+      opacity: 1;
+    }
+    .choice-status {
+      margin-top: 4px;
+      font-size: 12px;
+      color: #6b7280;
+    }
+    .choice-status-failed {
+      color: #b91c1c;
+    }
   `;
 
   protected willUpdate(changed: PropertyValues) {
@@ -589,9 +631,10 @@ export class LiltMessageList extends LitElement {
   }
 
   private _renderAssistantBody(message: Message) {
+    const bodyText = message.choiceButtons ? message.choiceButtons.displayText : message.text;
     const progress = message.progress;
     if (!progress) {
-      return message.text ? this._renderMarkdown(message.text) : html``;
+      return bodyText ? this._renderMarkdown(bodyText) : html``;
     }
 
     const thinkingLines = progress.thinkingText ? progress.thinkingText.split("\n") : [];
@@ -600,9 +643,9 @@ export class LiltMessageList extends LitElement {
     const hasThinkingRest = thinkingLines.length > LiltMessageList.THINKING_PREVIEW_LINES;
 
     const hasAnswer =
-      Boolean(message.text?.trim()) &&
-      message.text !== "実行開始を待っています..." &&
-      message.text !== "実行中...";
+      Boolean(bodyText?.trim()) &&
+      bodyText !== "実行開始を待っています..." &&
+      bodyText !== "実行中...";
 
     const hasVisibleProgress =
       progress.statusLines.length > 0 ||
@@ -690,7 +733,39 @@ export class LiltMessageList extends LitElement {
 
         ${message.pending && progress.pendingLabel ? html`<div class="tool-label">${progress.pendingLabel}</div>` : ""}
       </div>` : ""}
-      ${hasAnswer ? html`<div class="${hasVisibleProgress ? "assistant-answer" : ""}">${this._renderMarkdown(message.text!)}</div>` : ""}
+      ${hasAnswer ? html`<div class="${hasVisibleProgress ? "assistant-answer" : ""}">${this._renderMarkdown(bodyText!)}</div>` : ""}
+    `;
+  }
+
+  private _onChoiceClick(message: Message, index: number) {
+    this.dispatchEvent(new CustomEvent("choice-selected", {
+      detail: { conversationId: this.conversationId, messageId: message.id, index },
+      bubbles: true,
+      composed: true
+    }));
+  }
+
+  private _renderChoiceButtons(message: Message) {
+    const choiceButtons = message.choiceButtons;
+    if (!choiceButtons) {
+      return html``;
+    }
+    const state = choiceButtons.state;
+    const clickable = state === "pending";
+    return html`
+      <div class="choice-buttons" role="group" aria-label="選択肢">
+        ${choiceButtons.choices.map((label, index) => html`
+          <button
+            type="button"
+            class="choice-button ${state === "selected" && choiceButtons.selectedChoiceIndex === index ? "choice-button-selected" : ""}"
+            ?disabled=${!clickable}
+            @click=${() => this._onChoiceClick(message, index)}
+          >${label}${state === "selected" && choiceButtons.selectedChoiceIndex === index ? " (選択済み)" : ""}</button>
+        `)}
+      </div>
+      ${state === "selecting" ? html`<div class="choice-status">送信中...</div>` : ""}
+      ${state === "failed" ? html`<div class="choice-status choice-status-failed">選択による送信を確認できませんでした</div>` : ""}
+      ${!choiceButtons.state ? html`<div class="choice-status">この候補は読み取り専用です</div>` : ""}
     `;
   }
 
@@ -748,6 +823,7 @@ export class LiltMessageList extends LitElement {
                       <div class="msg msg-assistant ${m.pending ? "msg-pending" : ""}">${this._renderAssistantBody(m)}</div>
                       ${this._renderMessageTimestamp(m, "assistant")}
                     </div>
+                    ${!m.pending ? this._renderChoiceButtons(m) : ""}
                     ${!m.pending && m.text ? html`
                       <div class="msg-actions msg-actions-assistant">
                         <button class="action-btn" title="コピー" @click=${() => this._copyText(m.text ?? "")}>

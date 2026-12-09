@@ -162,7 +162,10 @@ export function registerAgentConversationIpcHandlers({
         ok: true,
         requestId,
         request: { text: originalText },
-        response: { text: result.text }
+        response: {
+          text: result.text,
+          ...(result.choices ? { choices: result.choices, displayText: result.displayText, responseId: result.responseId } : {})
+        }
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

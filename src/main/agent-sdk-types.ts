@@ -14,7 +14,18 @@ export type AgentError = {
   retryable: boolean;
 };
 
-type AgentSuccess = { ok: true; text: string };
+/** Identifies the backend item a set of choice buttons answers, for history reconciliation (Issue #58). */
+export type ChoiceResponseId = { conversationId?: string; threadId: string; itemId: string };
+
+type AgentSuccess = {
+  ok: true;
+  text: string;
+  /** Present only for a persistent dialog turn whose final reply ends with a valid lilto-choices block. */
+  choices?: string[];
+  /** `text` with the lilto-choices block removed, for display next to `choices`. */
+  displayText?: string;
+  responseId?: ChoiceResponseId;
+};
 type AgentFailure = { ok: false; error: AgentError };
 export type AgentResult = AgentSuccess | AgentFailure;
 
@@ -52,7 +63,7 @@ export type ThreadEvent =
 
 export type ThreadItem =
   | { id: string; type: "reasoning"; text: string }
-  | { id: string; type: "agent_message"; text: string }
+  | { id: string; type: "agent_message"; text: string; phase?: string }
   | { id: string; type: "command_execution"; command: string; status: "in_progress" | "completed" | "failed" }
   | { id: string; type: "mcp_tool_call"; tool: string; server: string; arguments: unknown; status: "in_progress" | "completed" | "failed" }
   | { id: string; type: "error"; message?: string; text?: string; error?: { message?: string; code?: string } }
