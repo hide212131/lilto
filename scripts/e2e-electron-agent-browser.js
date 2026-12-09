@@ -638,7 +638,10 @@ async function waitForResponse(page, expectedText, timeoutMs = 15000) {
           loopState: app.loopState,
           pendingAssistantMessageId: app._pendingAssistantMessageId,
           currentSessionId: app._currentSessionId,
-          messages: app.messages.map(({ role, text, pending, progress }) => ({ role, text, pending, progress }))
+          conversationRunIds: [...app._conversationRuns.keys()],
+          messages: app.messages.map(({ role, text, pending, progress, choiceButtons }) => ({
+            role, text, pending, progress, choiceButtons
+          }))
         }
       : null;
   });

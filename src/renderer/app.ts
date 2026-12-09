@@ -1224,6 +1224,20 @@ export class LiltApp extends LitElement {
     this._conversationRuns.set(conversationId, run);
     this._syncSelectedRun();
 
+    let runFinished = false;
+    // The run is "done" the moment its result is applied to state (so choice buttons/composer
+    // become interactive immediately); the trailing history refresh is a background resync and
+    // must not keep isSending/_conversationRuns stuck, or a fast click lands in that gap and the
+    // isSending guard silently drops it (idempotent: finally below also calls this).
+    const finishRun = () => {
+      if (runFinished) return;
+      runFinished = true;
+      this._conversationLoopStates.set(conversationId, run.loopState);
+      if (this._conversationRuns.get(conversationId) === run) this._conversationRuns.delete(conversationId);
+      this._syncSelectedRun();
+      void this._loadSchedules();
+    };
+
     try {
       const activeSession = this.sessions.find((session) => session.id === conversationId) ?? null;
       const result = await window.lilto.submitPrompt(
@@ -1261,6 +1275,7 @@ export class LiltApp extends LitElement {
             : undefined
         });
         if (choiceOrigin) this._markChoiceOriginSettled(conversationId, choiceOrigin.originMessageId, "selected");
+        finishRun();
         await this._refreshConversation(conversationId);
         await this.updateComplete;
         if (this._currentSessionId === conversationId) {
@@ -1326,10 +1341,7 @@ export class LiltApp extends LitElement {
         });
       }
     } finally {
-      this._conversationLoopStates.set(conversationId, run.loopState);
-      if (this._conversationRuns.get(conversationId) === run) this._conversationRuns.delete(conversationId);
-      this._syncSelectedRun();
-      void this._loadSchedules();
+      finishRun();
     }
   }
 
