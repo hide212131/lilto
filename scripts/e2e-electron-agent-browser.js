@@ -896,6 +896,41 @@ async function main() {
     await waitForResponse(page, schedulerFinal);
     console.log(`✓ Scheduler notification + follow-up rendered: "${schedulerMessage}" / "${schedulerFollowUp}"`);
 
+    console.log("Sending mocked prompt to trigger choice buttons...");
+    await fillComposerText(page, "[E2E_MOCK_CHOICES] 次の確認をしてください");
+    await clickComposerSend(page);
+    // The rendered bubble shows only the displayText: the trailing lilto-choices fence is stripped from view.
+    await waitForResponse(page, "[E2E_MOCK_FINAL] 次に何をしますか？");
+
+    const choiceButtons = messageList.locator(".choice-button");
+    const choiceCount = await choiceButtons.count();
+    if (choiceCount !== 3) {
+      throw new Error(`Expected 3 choice buttons, got ${choiceCount}`);
+    }
+    for (let index = 0; index < choiceCount; index += 1) {
+      if (await choiceButtons.nth(index).isDisabled()) {
+        throw new Error("Choice buttons should be clickable before a selection");
+      }
+    }
+    await choiceButtons.nth(0).click();
+
+    await waitForResponse(page, "[E2E_MOCK_FINAL] 要求「差分を確認する」を処理し、複数コマンドを実行して回答しました。");
+    const afterChoiceConversation = await page.evaluate(() => {
+      const app = document.querySelector("lilt-app");
+      return app.messages.map(({ role, text }) => ({ role, text }));
+    });
+    const choiceUserMessages = afterChoiceConversation.filter((message) => message.role === "user" && message.text === "差分を確認する");
+    if (choiceUserMessages.length !== 1) {
+      throw new Error(`Choice label should appear exactly once as a user message: ${JSON.stringify(afterChoiceConversation)}`);
+    }
+    const disabledAfterSelection = await Promise.all(
+      Array.from({ length: await choiceButtons.count() }, (_, index) => choiceButtons.nth(index).isDisabled())
+    );
+    if (!disabledAfterSelection.every(Boolean)) {
+      throw new Error("Choice buttons should all be disabled once one has been selected");
+    }
+    console.log("✓ Choice buttons render below the reply, clicking sends the label once as a user message, and all buttons disable afterward");
+
     const finalStatus = await waitForStatus(page, ["待機中"]);
     console.log(`✓ Final status: "${finalStatus}"`);
 
