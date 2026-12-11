@@ -1,5 +1,11 @@
 # Lessons
 
+## 2026-12-11 An un-guarded `onState` auto-render test listener can spin forever (OOM) once an edited test reaches a permanently-blocked state
+
+| Change | Mistake/Context | Rule to repeat |
+|---|---|---|
+| Issue #61（画面ロック中の組み込みブラウザ）で `test/browser-evaluate-controller.test.js` の「gates」テストを、ロックが新たにツールを拒否しなくなった挙動に合わせて書き換えた。 | `setup()` のレンダラ模擬は `controller.onState((state) => { if (state.panelRequested && !state.operationReady && ...) setImmediate(() => presentPanel(controller)); })` で、`test/helpers/browser-fakes.js` 側の `autoRenderer()`（1回答済みなら再送しない "asked" ガード付き）と違い重複防止が無い。元のテストはロック直後に `f.host.rendererAnswers = false` を立ててこのリスナーを無効化してから `onWindowHidden()`（永続的に `operationReady=false` のまま）へ進んでいたが、書き換え時にこの1行を見落として削除してしまい、`presentPanel()` → `publish()` → 同リスナー再発火 → `setImmediate(presentPanel)` の無限ループになった。`node --test` 1ファイルだけなら数秒で全 subtest が "ok" と出た直後に進行し、ファイル終了時の GC で初めてヒープ内の生きたオブジェクトが数GBに達して `Ineffective mark-compacts ... JavaScript heap out of memory` で SIGABRT、全テスト合計が180秒超に伸びて `npm run test:unit` 全体を壊す形で現れた（個々の subtest は全部 "ok" に見えるのに、ファイル単位の最終結果だけ "not ok" になる）。 | 既存の「レンダラが毎回答える」ヘルパーが重複防止ガード（一度答えたら次の明確な要求まで黙る等）を持っているかを確認し、持っていなければ「永続的に `operationReady` が戻らない状態」（hide・設定OFF・サスペンド等）へ進むテストの直前で、そのファイル独自の無効化フラグ（ここでは `rendererAnswers = false`）を立てる既存の作法を保つ。テストを書き換える際、変更対象のアサーションだけでなく、周辺の「一見無関係なセットアップ行」(今回の `rendererAnswers = false`) が無限ループ防止などの実質的な役割を持っていないか、削除前に意味を確認する。1ファイル内の全 subtest が "ok" でもファイル全体が "not ok"／巨大な `duration_ms`／`SIGABRT` で終わる場合は即メモリリーク（無限ループ）を疑い、該当ファイルを単独で `node --test <file>` 実行してから、変更前のベースライン（テストファイルとソースを両方 git stash で戻す）と比較して原因側（テスト変更かソース変更か）を先に特定する。 |
+
 ## 2026-12-09 A "finally"-only state cleanup can leave a guard flag stuck true after the UI already shows the result — inject artificial latency to confirm a suspected race before touching the fix
 
 | Change | Mistake/Context | Rule to repeat |
