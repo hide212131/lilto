@@ -640,23 +640,30 @@ async function main() {
   check("min: settings OFF while minimized closes the view and stops delivery", !offResult.ok && window.contentView.children.length === 0 && controller.ownership.getOwner().kind === "none", JSON.stringify(offResult));
   await controller.applySettings({ enabled: true, autoOpenOnToolUse: true, evaluateEnabled: true });
 
-  // screen lock / suspend: power events reach the controller; the old lease is never revived
+  // screen lock while minimized (Issue #61): the existing lease and DOM tools keep working; only
+  // screenshot explicitly refuses; unlock continues the same lease. Independently, suspend (unlike
+  // lock) still ends the lease and blocks new acquires; a later lock/unlock must not revive it.
   const detachPower = attachControllerToPowerMonitor(controller);
   const l = newRun("L");
   const lAcq = await acquireRetry(l.handle, `${base}/minimized`);
   const lLease = lAcq.result?.leaseId;
-  blockPresent = true;
   powerMonitor.emit("lock-screen");
   const locked = await controller.getText(l.handle, { leaseId: lLease });
-  check("min: (simulated lock-screen event) operations are refused with SYSTEM_LOCKED and the lease ends", !locked.ok && locked.error.code === "SYSTEM_LOCKED" && controller.ownership.getOwner().kind === "none", JSON.stringify(locked));
-  powerMonitor.emit("suspend");
+  check("min: (simulated lock-screen event) the existing lease and DOM tools keep working", locked.ok && controller.ownership.getOwner().kind === "agent", JSON.stringify(locked).slice(0, 200));
+  check("min: (locked) panelVisible=false, operationReady=true, blockedReason=null", controller.getState().panelVisible === false && controller.getState().operationReady === true && controller.status().result.blockedReason === null);
+  const lockedShot = await controller.screenshot(l.handle, { leaseId: lLease });
+  check("min: (locked) screenshot refuses explicitly with SCREENSHOT_UNAVAILABLE, not retryable", !lockedShot.ok && lockedShot.error.code === "SCREENSHOT_UNAVAILABLE" && lockedShot.error.retryable === false, JSON.stringify(lockedShot));
   powerMonitor.emit("unlock-screen");
-  check("min: (simulated suspend) still blocked after unlock", (await controller.acquire(newRun("L").handle, { url: `${base}/minimized` })).error?.code === "SYSTEM_SUSPENDED");
+  const afterLockUnlock = await controller.getText(l.handle, { leaseId: lLease });
+  check("min: (simulated unlock-screen) the same lease still works", afterLockUnlock.ok && controller.ownership.getOwner().kind === "agent", JSON.stringify(afterLockUnlock).slice(0, 200));
+  powerMonitor.emit("suspend");
+  check("min: (simulated suspend, independent of lock) ends the lease", controller.ownership.getOwner().kind === "none");
+  check("min: (simulated suspend) new acquire refused with SYSTEM_SUSPENDED", (await controller.acquire(newRun("L2").handle, { url: `${base}/minimized` })).error?.code === "SYSTEM_SUSPENDED");
+  powerMonitor.emit("unlock-screen");
+  check("min: (simulated suspend) an unrelated unlock-screen does not clear suspend", (await controller.acquire(newRun("L3").handle, { url: `${base}/minimized` })).error?.code === "SYSTEM_SUSPENDED");
   powerMonitor.emit("resume");
-  blockPresent = false;
-  present();
   const lOld = await controller.getText(l.handle, { leaseId: lLease });
-  check("min: after resume the old lease is not revived", !lOld.ok, JSON.stringify(lOld));
+  check("min: after resume the pre-suspend lease is not revived", !lOld.ok, JSON.stringify(lOld));
   detachPower();
 
   // explicit hide (close button => tray) while minimized still ends the lease; show never revives it
@@ -737,6 +744,26 @@ async function main() {
   check("min: 20x minimize/restore: confirmed minimize, one trusted click each, current frame, state restored, lease kept", loopBad.length === 0, JSON.stringify(loopBad));
   check("min: no leftovers after the loop (one child view, no waiters)", window.contentView.children.length === 1 && controller.waiters.size === 0, `children=${window.contentView.children.length} waiters=${controller.waiters.size}`);
   report.minimized = { soakMs: SOAK_MS, windowEvents: winEvents.length, loop: loopResults };
+  controller.ownership.revokeAllRuns();
+
+  /* ---------- Issue #61: screen lock while NOT minimized keeps the lease; screenshot refuses explicitly ---------- */
+  await sleep(300);
+  const lockNormalDetach = attachControllerToPowerMonitor(controller);
+  const ln = newRun("A");
+  const lnAcq = await acquireRetry(ln.handle, `${base}/form`);
+  check("lock (normal display): acquire before locking", lnAcq.ok, JSON.stringify(lnAcq).slice(0, 200));
+  const lnLease = lnAcq.result?.leaseId;
+  powerMonitor.emit("lock-screen");
+  const lnText = await controller.getText(ln.handle, { leaseId: lnLease });
+  check("lock (normal display): same lease, DOM tools keep working (Issue #61)", lnText.ok && controller.ownership.getOwner().kind === "agent", JSON.stringify(lnText).slice(0, 200));
+  check("lock (normal display): panelVisible=false, operationReady=true, status blockedReason=null", controller.getState().panelVisible === false && controller.getState().operationReady === true && controller.status().result.blockedReason === null && controller.status().result.available === true);
+  const lnShot = await controller.screenshot(ln.handle, { leaseId: lnLease });
+  check("lock (normal display): screenshot refuses explicitly with SCREENSHOT_UNAVAILABLE, not retryable", !lnShot.ok && lnShot.error.code === "SCREENSHOT_UNAVAILABLE" && lnShot.error.retryable === false, JSON.stringify(lnShot));
+  powerMonitor.emit("unlock-screen");
+  const lnAfter = await controller.getText(ln.handle, { leaseId: lnLease });
+  check("lock (normal display): after unlock-screen the same lease still works and panelVisible returns", lnAfter.ok && lnAfter.state.panelVisible === true, JSON.stringify(lnAfter).slice(0, 200));
+  lockNormalDetach();
+  await controller.release(ln.handle, { leaseId: lnLease });
   controller.ownership.revokeAllRuns();
 
   /* ---------- crash isolation ---------- */
