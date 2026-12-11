@@ -108,7 +108,7 @@ test("evaluate runs while the window is unfocused or minimized (panelVisible=fal
   f.controller.onWindowRestored();
 });
 
-test("gates: occluded panel, hidden window, screen lock refuse before delivery (effect none)", async () => {
+test("gates: occluded panel and hidden window refuse before delivery (effect none); screen lock alone does not gate evaluate (Issue #61)", async () => {
   const f = await setup();
   f.controller.setPresentation({ open: true, occluded: true, resizing: false });
   const occluded = await f.evaluate("return 1;");
@@ -116,17 +116,29 @@ test("gates: occluded panel, hidden window, screen lock refuse before delivery (
   assert.equal(occluded.error.effect, "none");
   assert.equal(f.main.executed.length, 0);
   presentPanel(f.controller);
-  f.host.rendererAnswers = false; // a locked / hidden app has no renderer that answers layout requests
   f.controller.onSystemLocked();
   const locked = await f.evaluate("return 1;");
-  assert.equal(locked.error.code, "SYSTEM_LOCKED");
-  assert.equal(locked.error.effect, "none");
+  assert.equal(locked.ok, true, "evaluate keeps working on the already-prepared surface while locked");
   f.controller.onSystemUnlocked();
+  f.host.rendererAnswers = false; // heading into a permanently-blocked (hidden) state: stop the auto-answer listener above from spinning forever trying to satisfy it
   f.controller.onWindowHidden();
   const hidden = await f.evaluate("return 1;");
   assert.equal(hidden.error.code, "BROWSER_UNAVAILABLE");
   assert.equal(hidden.error.effect, "none");
-  assert.equal(f.main.executed.length, 0);
+});
+
+test("suspend (not lock) still revokes an evaluate-tainted lease so a later lock cannot revive it (Issue #61)", async () => {
+  const f = await setup();
+  presentPanel(f.controller);
+  const ok = await f.evaluate("return 1;");
+  assert.equal(ok.ok, true);
+  f.controller.onSystemSuspend();
+  f.controller.onSystemLocked();
+  f.controller.onSystemResume();
+  f.controller.onSystemUnlocked();
+  const after = await f.evaluate("return 1;");
+  assert.notEqual(after.error?.code, undefined);
+  assert.notEqual(after.ok, true, "the pre-suspend lease must not come back merely because lock/unlock followed resume");
 });
 
 test("script syntax errors are SCRIPT_SYNTAX_ERROR, effect none, and nothing runs in the page", async () => {

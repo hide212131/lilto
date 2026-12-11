@@ -811,20 +811,68 @@ test("hide mid-operation stops delivery and keeps the effect (not retryable once
   assert.equal(f.wc.inputs.length, 0, "nothing was delivered after the gate closed");
 });
 
-test("screen lock and suspend refuse with SYSTEM_* and end the lease; resume never revives it", async () => {
+test("screen lock alone (Issue #61) keeps the lease and DOM tools working, hides only panelVisible; suspend still refuses with SYSTEM_* and ends the lease; resume never revives a pre-suspend lease", async () => {
   const f = await acquired();
+  const before = f.controller.ownership.snapshotEpochs();
   f.controller.onSystemLocked();
-  assert.equal(f.controller.ownership.getOwner().kind, "none");
-  assert.equal((await f.controller.getText(f.a.handle, { leaseId: f.lease })).error.code, "SYSTEM_LOCKED");
-  assert.equal((await f.controller.acquire(f.issue("B").handle, { url: URL1 })).error.code, "SYSTEM_LOCKED");
-  assert.equal(f.controller.status().result.blockedReason, "SYSTEM_LOCKED");
+  assert.equal(f.controller.ownership.getOwner().kind, "agent", "lock alone must not end the lease");
+  assert.deepEqual(f.controller.ownership.snapshotEpochs(), before, "lock alone must not bump any ownership/interaction/document epoch");
+  const state = f.controller.getState();
+  assert.equal(state.panelVisible, false, "panelVisible reflects the lock even though the surface stays prepared");
+  assert.equal(state.operationReady, true);
+  assert.equal(f.controller.status().result.blockedReason, null, "lock is not reported as a blocking reason");
+  assert.equal(f.controller.status().result.available, true);
+  const text = await f.controller.getText(f.a.handle, { leaseId: f.lease });
+  assert.equal(text.ok, true, "DOM tools keep working on the existing lease while locked");
+  // A second run competing for the browser while locked is BROWSER_BUSY, not a lock-specific refusal:
+  // a new acquire is allowed in principle, but the browser is already owned by run A.
+  assert.equal((await f.controller.acquire(f.issue("B").handle, { url: URL1 })).error.code, "BROWSER_BUSY");
+  // A duplicate lock event is idempotent.
+  f.controller.onSystemLocked();
+  assert.equal(f.controller.ownership.getOwner().kind, "agent");
+  f.controller.onSystemUnlocked();
+  assert.equal(f.controller.getState().panelVisible, true, "unlock restores panelVisible with the same geometry (no re-measure)");
+  assert.equal((await f.controller.getText(f.a.handle, { leaseId: f.lease })).ok, true, "the same lease still works after unlock");
   f.controller.onSystemSuspend();
+  assert.equal(f.controller.ownership.getOwner().kind, "none", "suspend (unlike lock) ends the lease");
   assert.equal((await f.controller.acquire(f.issue("C").handle, { url: URL1 })).error.code, "SYSTEM_SUSPENDED");
   f.controller.onSystemUnlocked();
-  assert.equal((await f.controller.acquire(f.issue("D").handle, { url: URL1 })).error.code, "SYSTEM_SUSPENDED");
+  assert.equal((await f.controller.acquire(f.issue("D").handle, { url: URL1 })).error.code, "SYSTEM_SUSPENDED", "unlock alone does not clear a suspend");
   f.controller.onSystemResume();
-  assert.notEqual((await f.controller.getText(f.a.handle, { leaseId: f.lease })).ok, true, "the old lease is not revived");
+  assert.notEqual((await f.controller.getText(f.a.handle, { leaseId: f.lease })).ok, true, "the pre-suspend lease is not revived");
   assert.equal(f.controller.status().result.blockedReason, null);
+});
+
+test("locked (not minimized) and the renderer never reports a layout: falls back to the host content area, same as the minimized case (Issue #61)", async () => {
+  const f = setup();
+  f.controller.onSystemLocked();
+  const result = await f.controller.acquire(f.issue("A").handle, { url: URL1, timeoutMs: 300 });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.state.operationReady, true);
+  assert.equal(result.state.panelVisible, false, "locked, so panelVisible stays false even once operable");
+  assert.deepEqual(f.host.views[0].bounds, { x: 0, y: 0, width: f.host.content.width, height: f.host.content.height });
+});
+
+test("unlock after a fallback-measured layout forces a fresh real measurement before showing the panel (never trusts the fallback as final, Issue #61)", async () => {
+  const f = setup();
+  f.controller.onSystemLocked();
+  const result = await f.controller.acquire(f.issue("A").handle, { url: URL1, timeoutMs: 300 });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  f.controller.onSystemUnlocked();
+  assert.equal(f.controller.getState().operationReady, false, "the fallback bounds never satisfy a real geometry check on unlock");
+  presentPanel(f.controller);
+  assert.equal(f.controller.getState().operationReady, true);
+  assert.equal(f.controller.getState().panelVisible, true);
+});
+
+test("unlock with an already-valid, unchanged real measurement just republishes panelVisible (no re-measure)", async () => {
+  const f = await acquired();
+  const layoutRevision = f.controller.getState().layoutRevision;
+  f.controller.onSystemLocked();
+  f.controller.onSystemUnlocked();
+  assert.equal(f.controller.getState().layoutRevision, layoutRevision, "unchanged geometry must not trigger a relayout");
+  assert.equal(f.controller.getState().panelVisible, true);
+  assert.equal(f.controller.getState().operationReady, true);
 });
 
 test("modal and resize keep refusing with PANEL_OCCLUDED even while minimized", async () => {
@@ -890,6 +938,56 @@ test("screenshot failures are explicit: capture error, empty image, no page fram
     f.wc.capturePage = () => new Promise(() => {});
     const hung = await f.controller.screenshot(f.a.handle, { leaseId: f.lease, timeoutMs: 20000 });
     assert.equal(hung.error.code, "SCREENSHOT_UNAVAILABLE", "a capture that never answers is bounded");
+  });
+});
+
+test("screenshot refuses immediately while locked, before touching any capture API, and is not retryable (Issue #61)", async () => {
+  const f = await acquired();
+  f.wc.pageHandlers.viewport = async () => ({ ok: true, width: 480, height: 700, readyState: "complete" });
+  let captureCalled = false;
+  const originalCapture = f.wc.capturePage.bind(f.wc);
+  f.wc.capturePage = async (...args) => { captureCalled = true; return originalCapture(...args); };
+  let settleCalled = false;
+  f.wc.pageHandlers.settleFrames = async () => { settleCalled = true; return { ok: true }; };
+  await withPlatform("darwin", async () => {
+    f.controller.onSystemLocked();
+    const result = await f.controller.screenshot(f.a.handle, { leaseId: f.lease });
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, "SCREENSHOT_UNAVAILABLE");
+    assert.equal(result.error.retryable, false);
+    assert.equal(result.error.effect, "none");
+    assert.equal(settleCalled, false, "no page API is touched once the request is known-locked up front");
+    assert.equal(captureCalled, false);
+    assert.equal(f.controller.ownership.getOwner().kind, "agent", "unlike suspend, the lease survives a screenshot refusal under lock");
+  });
+});
+
+test("a screenshot that straddles a lock boundary (locked during settleFrames) is discarded, never returned, even though the lease and DOM tools keep working (Issue #61)", async () => {
+  const f = await acquired();
+  f.wc.pageHandlers.viewport = async () => ({ ok: true, width: 480, height: 700, readyState: "complete" });
+  let captureCalled = false;
+  const originalCapture = f.wc.capturePage.bind(f.wc);
+  f.wc.capturePage = async (...args) => { captureCalled = true; return originalCapture(...args); };
+  await withPlatform("darwin", async () => {
+    f.wc.pageHandlers.settleFrames = async () => { f.controller.onSystemLocked(); return { ok: true }; };
+    const straddled = await f.controller.screenshot(f.a.handle, { leaseId: f.lease });
+    assert.equal(straddled.ok, false);
+    assert.equal(straddled.error.code, "SCREENSHOT_UNAVAILABLE");
+    assert.equal(straddled.error.retryable, false);
+    assert.equal(captureCalled, false, "the capture API itself is never reached once a straddle is detected");
+    assert.equal((await f.controller.getText(f.a.handle, { leaseId: f.lease })).ok, true, "DOM tools on the same lease are unaffected");
+  });
+});
+
+test("after lock then unlock, a fresh screenshot call succeeds again (Issue #61)", async () => {
+  const f = await acquired();
+  f.wc.pageHandlers.viewport = async () => ({ ok: true, width: 480, height: 700, readyState: "complete" });
+  await withPlatform("darwin", async () => {
+    f.controller.onSystemLocked();
+    assert.equal((await f.controller.screenshot(f.a.handle, { leaseId: f.lease })).error.code, "SCREENSHOT_UNAVAILABLE");
+    f.controller.onSystemUnlocked();
+    const result = await f.controller.screenshot(f.a.handle, { leaseId: f.lease });
+    assert.equal(result.ok, true, JSON.stringify(result));
   });
 });
 
