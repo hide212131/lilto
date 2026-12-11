@@ -164,7 +164,7 @@ const BROWSER_ON_RULES = [
   "Normal flow: browser_acquire(url) -> browser_snapshot -> act by ref (click/fill/select/press/scroll) -> browser_wait or browser_snapshot to confirm.",
   "Always pass the latest snapshotId with a ref. Never reuse an old ref; after STALE_REF take a new snapshot.",
   "Success of browser_click only means input was delivered, not that the page reacted.",
-  "The browser works while minimized, unfocused or covered; panelVisible=false alone is no reason to stop. On missing tools, discovery or capability failures, BROWSER_BUSY, USER_INTERRUPTED, BROWSER_UNAVAILABLE, PANEL_* or SYSTEM_*, stop and tell the user. No external workarounds."
+  "The browser works while locked, minimized, unfocused or covered; panelVisible=false alone is no reason to stop. On SCREENSHOT_UNAVAILABLE, use DOM tools. On missing tools, discovery or capability failures, BROWSER_BUSY, USER_INTERRUPTED, BROWSER_UNAVAILABLE, PANEL_* or SYSTEM_*, stop and tell the user. No external workarounds."
 ];
 
 const UNSUPPORTED_WITHOUT_EVALUATE =

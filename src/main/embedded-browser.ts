@@ -159,12 +159,18 @@ export class EmbeddedBrowserController {
   private lastBounds: IntRect | null = null;
   /** Last real measurement, kept across a renderer reload (unlike lastBounds) for the minimized fallback (W1). */
   private savedBounds: IntRect | null = null;
+  /** True while `lastBounds` came from applyFallbackLayout() rather than a real renderer measurement; cleared by the next real one. Forces a re-measure on unlock (design 5) instead of trusting it as final. */
+  private usedFallbackLayout = false;
   private visibleNow = false;
   /** The view is prepared and shown natively (also while the host window is minimized). */
   private surfaceReady = false;
   /** Explicit hide (close-to-tray); a minimize never sets this. */
   private windowHidden = false;
   private locked = false;
+  /** Bumped on every lock-screen event (Issue #61); read only by screenshot() to discard a capture that straddled a lock boundary. */
+  private lockGeneration = 0;
+  /** Aborted immediately on lock, so an in-flight screenshot's subscription/timer is freed instead of waiting out its deadline. */
+  private readonly screenshotLockSignals = new Set<AbortController>();
   private suspended = false;
   /** Host window content size / zoom at the last accepted measurement (to detect a changed layout on restore). */
   private measured: { width: number; height: number; zoom: number } | null = null;
@@ -267,6 +273,7 @@ export class EmbeddedBrowserController {
   requestRelayout(): void {
     this.layoutRevision += 1;
     this.needsRelayout = true;
+    this.usedFallbackLayout = false;
     this.gate.reset(this.rendererEpoch, this.layoutRevision);
     this.ownership.bumpInteraction();
     this.applyView();
@@ -312,14 +319,14 @@ export class EmbeddedBrowserController {
   updateViewport(update: BrowserViewportUpdate): boolean {
     if (!this.gate.accept(update)) return false;
     const content = this.host.getContentSize();
-    // A minimized window may report a collapsed viewport, and on Windows the host's own content size
-    // can also collapse to zero while minimized: either way, adopt the panel state but keep the last
+    // A minimized or locked window may report a collapsed viewport, and on Windows the host's own content
+    // size can also collapse to zero while minimized: either way, adopt the panel state but keep the last
     // known-good surface instead of destroying it with an unusable measurement.
     const collapsed =
       update.viewport.width <= 0 || update.viewport.height <= 0 || update.hostViewport.width <= 0 || update.hostViewport.height <= 0 ||
       content.width <= 0 || content.height <= 0;
     const knownGood = this.lastBounds ?? this.savedBounds;
-    if (collapsed && update.panelOpen && knownGood !== null && this.host.getWindowState().minimized) {
+    if (collapsed && update.panelOpen && knownGood !== null && (this.host.getWindowState().minimized || this.locked)) {
       this.adoptPresentation({ open: update.panelOpen, occluded: update.occluded, resizing: update.resizing }, { measured: true });
       this.lastBounds = knownGood;
       this.applyView();
@@ -339,6 +346,7 @@ export class EmbeddedBrowserController {
     this.lastBounds = computeViewBounds(clamped, zoom, content);
     if (this.lastBounds) this.savedBounds = this.lastBounds;
     this.measured = { width: content.width, height: content.height, zoom };
+    this.usedFallbackLayout = false;
     this.applyView();
     this.publish();
     return true;
@@ -361,7 +369,8 @@ export class EmbeddedBrowserController {
       view.setVisible(false);
     }
     this.surfaceReady = ready;
-    this.visibleNow = ready && win.visible && !win.minimized;
+    // Prepared and attached while locked (design 61): panelVisible stays false even though operationReady can be true.
+    this.visibleNow = ready && win.visible && !win.minimized && !this.locked;
   }
 
   /** Tools may touch the page: surface prepared and the environment gate open. Independent of the minimized state. */
@@ -439,13 +448,38 @@ export class EmbeddedBrowserController {
     this.requestRelayout();
   }
 
+  /**
+   * Screen lock alone (Issue #61): operations continue on the existing lease and new acquires are still
+   * allowed, so unlike suspend this must NOT call systemBlocked() or touch any ownership/view/document
+   * epoch. Only panelVisible (via applyView) reflects it. Idempotent: a duplicate lock-screen event just
+   * republishes the same state. The generation counter is read only by screenshot(), to discard a capture
+   * that straddled a lock boundary.
+   */
   onSystemLocked(): void {
     this.locked = true;
-    this.systemBlocked();
+    this.lockGeneration += 1;
+    for (const controller of [...this.screenshotLockSignals]) controller.abort();
+    this.applyView();
+    this.publish();
   }
 
+  /**
+   * Unlock alone never reopens the panel or refocuses the window. While still minimized, defer any real
+   * geometry comparison to onWindowRestored() (same as a bare applyView would). Otherwise, re-measure only
+   * if the content size/zoom actually changed since the last accepted measurement, a relayout was already
+   * pending, or the current surface came from the minimized/locked fallback (never trusted as final).
+   */
   onSystemUnlocked(): void {
     this.locked = false;
+    if (!this.host.getWindowState().minimized) {
+      const content = this.host.getContentSize();
+      const zoom = this.host.getZoomFactor();
+      const same = this.measured && this.measured.width === content.width && this.measured.height === content.height && this.measured.zoom === zoom;
+      if (!same || this.needsRelayout || this.usedFallbackLayout) {
+        this.requestRelayout();
+        return;
+      }
+    }
     this.applyView();
     this.publish();
   }
@@ -816,29 +850,32 @@ export class EmbeddedBrowserController {
   /* ------------------------------------------------------------ tool core */
 
   /**
-   * The environment gate shared by every tool: settings, teardown, an explicitly hidden window, screen lock /
-   * suspend, and in-app modal / resize. A minimized, unfocused or covered window is NOT a reason to refuse.
+   * The environment gate shared by every tool: settings, teardown, an explicitly hidden window, suspend,
+   * and in-app modal / resize. A minimized, locked, unfocused or covered window is NOT a reason to refuse
+   * (Issue #61 removed the screen-lock refusal here; only browser_screenshot has its own lock-specific
+   * check, since freshness cannot be proven for a captured image the way it can for DOM state).
    */
   private environmentError(): BrowserError | null {
     if (!this.enabled) return new BrowserError("BROWSER_DISABLED", "The embedded browser is disabled in settings");
     const win = this.disposed ? null : this.host.getWindowState();
     if (!win || !win.present || this.windowHidden || (!win.visible && !win.minimized)) return new BrowserError("BROWSER_UNAVAILABLE", WINDOW_HIDDEN_MESSAGE);
     if (this.suspended) return new BrowserError("SYSTEM_SUSPENDED", "The computer is suspending or has just resumed; call a tool again later", { retryable: true });
-    if (this.locked) return new BrowserError("SYSTEM_LOCKED", "The screen is locked; browser operations are paused until it is unlocked", { retryable: true });
     if (this.presentation.occluded || this.presentation.resizing) return new BrowserError("PANEL_OCCLUDED", "A dialog or resize is covering the browser panel", { retryable: true });
     return null;
   }
 
   /**
    * On some platforms (observed on Windows) a minimized window's renderer never completes a layout
-   * measurement, so the real report that normally satisfies `needsRelayout` never arrives. Only once the
-   * wait has actually timed out, and only while minimized, fall back to the last known-good surface size
-   * (this epoch's `lastBounds`, else the last `savedBounds` across a reload, else the full host content
-   * area) so operations are not permanently blocked. A real measurement on restore still re-validates it.
+   * measurement, so the real report that normally satisfies `needsRelayout` never arrives. The screen
+   * lock case (Issue #61) is the same shape: a locked renderer may never answer either. Only once the
+   * wait has actually timed out, and only while minimized or locked, fall back to the last known-good
+   * surface size (this epoch's `lastBounds`, else the last `savedBounds` across a reload, else the full
+   * host content area) so operations are not permanently blocked. A real measurement on restore/unlock
+   * still re-validates it (`usedFallbackLayout` forces that re-check even when geometry looks unchanged).
    */
   private applyMinimizedFallbackLayout(): boolean {
     if (!this.needsRelayout) return false;
-    if (!this.host.getWindowState().minimized) return false;
+    if (!this.host.getWindowState().minimized && !this.locked) return false;
     let fallback = this.lastBounds ?? this.savedBounds;
     if (!fallback) {
       const content = this.host.getContentSize();
@@ -855,6 +892,7 @@ export class EmbeddedBrowserController {
     if (!fallback) return false;
     this.lastBounds = fallback;
     this.needsRelayout = false;
+    this.usedFallbackLayout = true;
     this.applyView();
     this.publish();
     return true;
@@ -1265,50 +1303,80 @@ export class EmbeddedBrowserController {
     });
   }
 
+  /** Issue #61: the one explicit, non-retryable reason a screenshot (and only a screenshot) refuses while locked. */
+  private screenshotLockedError(): BrowserError {
+    return new BrowserError(
+      "SCREENSHOT_UNAVAILABLE",
+      "The screen is locked and a current screenshot is unavailable. Use browser_snapshot or browser_get_text if possible.",
+      { retryable: false, effect: "none" }
+    );
+  }
+
   screenshot(run: BrowserRunHandle, args: { leaseId: string }) {
     return this.run(run, args.leaseId, {}, async (ctx) => {
       ctx.check();
+      // Issue #61: no freshness proof exists for a captured image the way there is for DOM state, so a
+      // locked screen refuses up front, before any capture API is even touched.
+      if (this.locked) throw this.screenshotLockedError();
       const wc = this.liveContents();
       if (!wc) throw new BrowserError("PAGE_CRASHED", "The page is not available");
-      // Current frame only: wait for the page to paint, then capture while hidden-safe (design 7). No cached image,
-      // no restore of the window. A page whose frames cannot be produced fails explicitly.
-      let image: ImageLike;
-      if (process.platform === "win32" && wc.beginFrameSubscription) {
-        // win32-only: a minimized window's compositor can silently stop presenting new frames, which makes
-        // capturePage() succeed with a stale image instead of erroring — and on CI's software compositor,
-        // capturePage() can even return a stale surface right after beginFrameSubscription confirms a fresh
-        // one was presented, because the two draw from different pipelines. So on win32 we capture the exact
-        // bitmap handed to the subscription callback instead of calling capturePage() at all; that bitmap is
-        // the presented frame, not a separate (possibly-stale) read of it. Extra conditions on top of "take
-        // the first presented frame" were tried and dropped after real Windows runs: requiring a *second*
-        // post-settle frame, and requiring the frame to arrive *after* settleFrames resolves, both discarded
-        // the only frame a static page ever presents, turning every such screenshot into a false
-        // SCREENSHOT_UNAVAILABLE. settleFrames still runs first so the frame it produces is in flight before
-        // the subscription starts.
-        this.unwrap(await this.page("settleFrames", {}));
+      // Tracks lock transitions across this one request (design 61 §4): accepted at lock boundary, checked
+      // again at delivery and immediately before the image is returned, so a capture that straddled a lock
+      // — queued just before it, caught mid-capture, or locked again right before returning — is discarded
+      // rather than handed back as a (possibly stale, possibly lock-screen) image.
+      const lockGenAtStart = this.lockGeneration;
+      const lockAbort = new AbortController();
+      this.screenshotLockSignals.add(lockAbort);
+      const assertNotStraddled = () => {
+        if (this.lockGeneration !== lockGenAtStart) throw this.screenshotLockedError();
+      };
+      try {
+        // Current frame only: wait for the page to paint, then capture while hidden-safe (design 7). No cached image,
+        // no restore of the window. A page whose frames cannot be produced fails explicitly.
+        let image: ImageLike;
+        if (process.platform === "win32" && wc.beginFrameSubscription) {
+          // win32-only: a minimized window's compositor can silently stop presenting new frames, which makes
+          // capturePage() succeed with a stale image instead of erroring — and on CI's software compositor,
+          // capturePage() can even return a stale surface right after beginFrameSubscription confirms a fresh
+          // one was presented, because the two draw from different pipelines. So on win32 we capture the exact
+          // bitmap handed to the subscription callback instead of calling capturePage() at all; that bitmap is
+          // the presented frame, not a separate (possibly-stale) read of it. Extra conditions on top of "take
+          // the first presented frame" were tried and dropped after real Windows runs: requiring a *second*
+          // post-settle frame, and requiring the frame to arrive *after* settleFrames resolves, both discarded
+          // the only frame a static page ever presents, turning every such screenshot into a false
+          // SCREENSHOT_UNAVAILABLE. settleFrames still runs first so the frame it produces is in flight before
+          // the subscription starts.
+          this.unwrap(await this.page("settleFrames", {}));
+          ctx.check();
+          assertNotStraddled();
+          image = await this.awaitPresentedFrame(wc, SCREENSHOT_CAPTURE_MS, lockAbort.signal);
+        } else {
+          this.unwrap(await this.page("settleFrames", {}));
+          ctx.check();
+          assertNotStraddled();
+          image = await this.capturePageWithTimeout(wc, SCREENSHOT_CAPTURE_MS, lockAbort.signal);
+        }
         ctx.check();
-        image = await this.awaitPresentedFrame(wc, SCREENSHOT_CAPTURE_MS);
-      } else {
-        this.unwrap(await this.page("settleFrames", {}));
-        ctx.check();
-        image = await this.capturePageWithTimeout(wc, SCREENSHOT_CAPTURE_MS);
+        assertNotStraddled();
+        if (!image.getSize().width || !image.getSize().height) throw new BrowserError("SCREENSHOT_UNAVAILABLE", "The page surface could not be captured");
+        const { width, height } = image.getSize();
+        const edge = Math.max(width, height);
+        let outWidth = width;
+        let outHeight = height;
+        if (edge > BROWSER_LIMITS.screenshotMaxEdge) {
+          const scale = BROWSER_LIMITS.screenshotMaxEdge / edge;
+          outWidth = Math.max(1, Math.round(width * scale));
+          outHeight = Math.max(1, Math.round(height * scale));
+          image = image.resize({ width: outWidth, height: outHeight });
+        }
+        const png = image.toPNG();
+        if (png.byteLength > BROWSER_LIMITS.screenshotMaxBytes) throw new BrowserError("RESULT_TOO_LARGE", "The screenshot exceeds 1 MiB; scroll to a smaller region or use browser_get_text");
+        const viewport = this.unwrap(await this.page<{ width: number; height: number }>("viewport", {}));
+        assertNotStraddled();
+        return { mimeType: "image/png" as const, width: outWidth, height: outHeight, viewportWidth: viewport.width, viewportHeight: viewport.height, imageBase64: png.toString("base64") };
+      } finally {
+        this.screenshotLockSignals.delete(lockAbort);
       }
-      ctx.check();
-      if (!image.getSize().width || !image.getSize().height) throw new BrowserError("SCREENSHOT_UNAVAILABLE", "The page surface could not be captured");
-      const { width, height } = image.getSize();
-      const edge = Math.max(width, height);
-      let outWidth = width;
-      let outHeight = height;
-      if (edge > BROWSER_LIMITS.screenshotMaxEdge) {
-        const scale = BROWSER_LIMITS.screenshotMaxEdge / edge;
-        outWidth = Math.max(1, Math.round(width * scale));
-        outHeight = Math.max(1, Math.round(height * scale));
-        image = image.resize({ width: outWidth, height: outHeight });
-      }
-      const png = image.toPNG();
-      if (png.byteLength > BROWSER_LIMITS.screenshotMaxBytes) throw new BrowserError("RESULT_TOO_LARGE", "The screenshot exceeds 1 MiB; scroll to a smaller region or use browser_get_text");
-      const viewport = this.unwrap(await this.page<{ width: number; height: number }>("viewport", {}));
-      return { mimeType: "image/png" as const, width: outWidth, height: outHeight, viewportWidth: viewport.width, viewportHeight: viewport.height, imageBase64: png.toString("base64") };
     });
   }
 
@@ -1325,7 +1393,12 @@ export class EmbeddedBrowserController {
    * (older Electron versions, or a test fake that only models the image) is *not* treated as empty — it is
    * passed through unchanged, so real desktops and existing fakes keep today's behavior.
    */
-  private awaitPresentedFrame(wc: WebContentsLike, timeoutMs: number): Promise<ImageLike> {
+  /**
+   * `lockSignal` (Issue #61): aborted immediately by onSystemLocked() so a subscription in flight when the
+   * screen locks is torn down right away instead of idling out its own timeout; the caller still discards
+   * the result via its own lock-generation check, this is purely about freeing the subscription promptly.
+   */
+  private awaitPresentedFrame(wc: WebContentsLike, timeoutMs: number, lockSignal?: AbortSignal): Promise<ImageLike> {
     const begin = wc.beginFrameSubscription;
     if (!begin) {
       return Promise.reject(new BrowserError("SCREENSHOT_UNAVAILABLE", "No new frame was presented before the deadline"));
@@ -1335,6 +1408,7 @@ export class EmbeddedBrowserController {
       const cleanup = () => {
         settled = true;
         clearTimeout(timer);
+        lockSignal?.removeEventListener("abort", onLockAbort);
         try {
           wc.endFrameSubscription?.();
         } catch {
@@ -1351,7 +1425,10 @@ export class EmbeddedBrowserController {
         cleanup();
         reject(err);
       };
+      const onLockAbort = () => finishReject(this.screenshotLockedError());
       const timer = setTimeout(() => finishReject(new BrowserError("SCREENSHOT_UNAVAILABLE", "No new frame was presented before the deadline")), timeoutMs);
+      if (lockSignal?.aborted) return onLockAbort();
+      lockSignal?.addEventListener("abort", onLockAbort, { once: true });
       try {
         begin.call(wc, false, (image, dirtyRect) => {
           logScreenshotDebug(image, dirtyRect);
@@ -1371,12 +1448,20 @@ export class EmbeddedBrowserController {
     });
   }
 
-  private async capturePageWithTimeout(wc: WebContentsLike, timeoutMs: number): Promise<ImageLike> {
+  private async capturePageWithTimeout(wc: WebContentsLike, timeoutMs: number, lockSignal?: AbortSignal): Promise<ImageLike> {
     try {
       let timer: NodeJS.Timeout | undefined;
       const limit = new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error("capture timed out")), timeoutMs); });
-      return await Promise.race([wc.capturePage(undefined, { stayHidden: true }), limit]).finally(() => clearTimeout(timer));
-    } catch {
+      const racers: Array<Promise<ImageLike>> = [wc.capturePage(undefined, { stayHidden: true }), limit];
+      if (lockSignal) {
+        racers.push(new Promise<never>((_resolve, reject) => {
+          if (lockSignal.aborted) return reject(this.screenshotLockedError());
+          lockSignal.addEventListener("abort", () => reject(this.screenshotLockedError()), { once: true });
+        }));
+      }
+      return await Promise.race(racers).finally(() => clearTimeout(timer));
+    } catch (error) {
+      if (error instanceof BrowserError) throw error;
       throw new BrowserError("SCREENSHOT_UNAVAILABLE", "The page surface could not be captured");
     }
   }
