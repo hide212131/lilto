@@ -138,7 +138,7 @@ export class AppUpdateService {
       }
       prepared = true;
       this.setState({ status: "installing" });
-      this.updater.quitAndInstall(false, true);
+      this.updater.quitAndInstall(true, true);
     } catch (error) {
       this.installStarted = false;
       if (prepared) {

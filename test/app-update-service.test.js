@@ -59,11 +59,13 @@ test("Windows update service requires consent before download and installs once"
   await service.download();
   assert.equal(service.getSnapshot().status, "downloaded");
   assert.equal(service.getSnapshot().progress, 100);
+  assert.equal(updater.installCalls, 0);
   await service.install();
   assert.equal(updater.installCalls, 1);
-  assert.deepEqual(updater.installArgs, [false, true]);
+  assert.deepEqual(updater.installArgs, [true, true]);
   assert.ok(states.every((state, index) => index === 0 || state.revision > states[index - 1].revision));
   await assert.rejects(service.install(), /インストールできる更新がありません/);
+  assert.equal(updater.installCalls, 1);
 });
 
 function createPollingService(updater = new FakeUpdater(), supported = true) {
