@@ -106,7 +106,7 @@ async function verifyParallelConversations(page) {
   await input.fill("C failed additional instruction");
   await page.evaluate((d) => {
     const app = document.querySelector("lilt-app");
-    app.shadowRoot.querySelector("lilt-composer").shadowRoot.querySelector("button:last-child").click();
+    app.shadowRoot.querySelector("lilt-composer").shadowRoot.querySelector(".btn-send").click();
     app._conversationRuns.delete(app.activeSessionId);
     void app._openConversation(d);
   }, d);

@@ -405,7 +405,7 @@ export class LiltComposer extends LitElement {
               ${this.isSending
                 ? html`<button class="btn-abort" @click=${this._onAbort}>中断</button>`
                 : null}
-              <button .disabled=${this.disabled || this._readingImages || (!this.isSending && this.modelSaving)} @click=${this._onSend}>${this.isSending ? "追加指示を送信" : "送信"}</button>
+              <button class="btn-send" .disabled=${this.disabled || this._readingImages || (!this.isSending && this.modelSaving)} @click=${this._onSend}>${this.isSending ? "追加指示を送信" : "送信"}</button>
             </div>
           </div>
         </div>
