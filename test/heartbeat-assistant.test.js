@@ -47,7 +47,7 @@ function createProviderSettings(overrides = {}) {
   };
 }
 
-function createService({ providerSettings, runtimeResult, listSchedules = [] }) {
+function createService({ providerSettings, getProviderSettings, runtimeResult, listSchedules = [] }) {
   const notifications = [];
   const schedulerCalls = [];
   const runtimeCalls = [];
@@ -87,7 +87,7 @@ function createService({ providerSettings, runtimeResult, listSchedules = [] }) 
       }
     },
     userDataDir,
-    getProviderSettings: () => providerSettings,
+    getProviderSettings: getProviderSettings ?? (() => providerSettings),
     broadcastNotification(event) {
       notifications.push({ event });
     },
@@ -257,4 +257,28 @@ test("runPatrol は旧 heartbeat-assistant-state.json を互換読込して新 s
   const migrated = JSON.parse(fs.readFileSync(path.join(userDataDir, "heartbeat_state.json"), "utf8"));
   assert.equal(migrated.version, 1);
   assert.equal(typeof migrated.lastNotified["message:legacy-1"], "number");
+});
+test("runPatrol は巡回ごとに getProviderSettings を読み直し、次回の巡回へ新しいモデルを渡す", async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "lilto-heartbeat-"));
+  const heartbeatPath = path.join(tempDir, "HEARTBEAT.md");
+  fs.writeFileSync(heartbeatPath, "check quietly", "utf8");
+  let currentModelId = "model-a";
+  // Mirrors providerSettingsService.getState(): a fresh object every call, never a shared reference.
+  const getProviderSettings = () => createProviderSettings({
+    oauthModelId: currentModelId,
+    heartbeatSettings: { enabled: true, filePath: heartbeatPath, intervalMinutes: 30, showDesktopNotifications: true }
+  });
+  const { service, runtimeCalls } = createService({
+    providerSettings: getProviderSettings(),
+    getProviderSettings,
+    runtimeResult: async () => ({ ok: true, text: "HEARTBEAT_OK" })
+  });
+
+  await service.runPatrol();
+  currentModelId = "model-b";
+  await service.runPatrol();
+
+  assert.equal(runtimeCalls.length, 2);
+  assert.equal(runtimeCalls[0][1].oauthModelId, "model-a");
+  assert.equal(runtimeCalls[1][1].oauthModelId, "model-b");
 });
