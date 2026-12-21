@@ -52,6 +52,8 @@ contextBridge.exposeInMainWorld("lilto", {
   listModels: async (payload: unknown) => ipcRenderer.invoke("models:list", payload),
   getProviderSettings: async () => ipcRenderer.invoke("providers:getSettings"),
   saveProviderSettings: async (settings: unknown) => ipcRenderer.invoke("providers:saveSettings", settings),
+  saveProviderModel: async (payload: { expectedActiveProvider: string; modelId: string }) =>
+    ipcRenderer.invoke("providers:saveModel", payload),
   getHeartbeatStatus: async (): Promise<HeartbeatAssistantStatus> => ipcRenderer.invoke("heartbeat:getStatus"),
   listSchedules: async (): Promise<
     | { ok: true; schedules: SchedulerScheduleSummary[] }

@@ -94,7 +94,16 @@ export function registerAuthAndProviderIpcHandlers({
     return await modelCatalogService.listOauthModels(oauthProvider, networkProxy);
   });
 
-  ipcMain.handle("providers:saveSettings", async (_event, payload: unknown) => {
+  // Settings writes (full save and the model-only save below) must not interleave: a full save's
+  // await on browserSettingsFlow.prepare() could otherwise straddle a concurrent model-only write.
+  let settingsWriteQueue: Promise<unknown> = Promise.resolve();
+  function enqueueSettingsWrite<T>(task: () => Promise<T>): Promise<T> {
+    const result = settingsWriteQueue.then(task, task);
+    settingsWriteQueue = result.catch(() => {});
+    return result;
+  }
+
+  ipcMain.handle("providers:saveSettings", (_event, payload: unknown) => enqueueSettingsWrite(async () => {
     const preview = providerSettingsService.preview(payload);
     if (!preview.ok) return preview;
     const current = providerSettingsService.getState().browserSettings;
@@ -129,5 +138,25 @@ export function registerAuthAndProviderIpcHandlers({
       await browserSettingsFlow?.commit(current).catch(() => {});
     }
     return result;
-  });
+  }));
+
+  ipcMain.handle("providers:saveModel", (_event, payload: unknown) => enqueueSettingsWrite(async () => {
+    if (
+      !payload ||
+      typeof payload !== "object" ||
+      typeof (payload as { expectedActiveProvider?: unknown }).expectedActiveProvider !== "string" ||
+      typeof (payload as { modelId?: unknown }).modelId !== "string"
+    ) {
+      return { ok: false, error: { code: "INVALID_REQUEST", message: "expectedActiveProvider / modelId は必須です" } };
+    }
+    const { expectedActiveProvider, modelId } = payload as { expectedActiveProvider: string; modelId: string };
+    if (expectedActiveProvider !== "oauth" && expectedActiveProvider !== "custom-openai-completions") {
+      return { ok: false, error: { code: "INVALID_REQUEST", message: "expectedActiveProvider が不正です" } };
+    }
+    const result = providerSettingsService.saveModel({ expectedActiveProvider, modelId });
+    if (result.ok) {
+      agentRuntime.refreshProviderSettings();
+    }
+    return result;
+  }));
 }

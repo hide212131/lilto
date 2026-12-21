@@ -246,6 +246,12 @@ declare global {
         | { ok: true; state: ProviderSettings }
         | { ok: false; error: { code: string; message: string } }
       >;
+      saveProviderModel: (
+        payload: { expectedActiveProvider: ActiveProvider; modelId: string }
+      ) => Promise<
+        | { ok: true; state: ProviderSettings }
+        | { ok: false; error: { code: string; message: string } }
+      >;
       listSchedules: () => Promise<
         | { ok: true; schedules: SchedulerScheduleSummary[] }
         | { ok: false; error: { code: string; message: string } }

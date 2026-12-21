@@ -25,6 +25,7 @@ const EXPECTED_HANDLE_CHANNELS = [
   "heartbeat:getStatus",
   "models:list",
   "providers:saveSettings",
+  "providers:saveModel",
   "scheduler:list",
   "scheduler:delete",
   "scheduler:showNotification",
@@ -64,11 +65,11 @@ function extractMatches(content, pattern) {
   return [...content.matchAll(pattern)].map((match) => match[1]).sort();
 }
 
-test("main ipc と preload invoke は同じ 50 チャネルを公開する", () => {
+test("main ipc と preload invoke は同じ 51 チャネルを公開する", () => {
   const mainChannels = extractMatches(ipcContent, /ipcMain\.handle\("([^"]+)"/g);
   const preloadChannels = [...new Set(extractMatches(preloadContent, /ipcRenderer\.invoke\("([^"]+)"/g))].sort();
 
-  assert.equal(mainChannels.length, 50);
+  assert.equal(mainChannels.length, 51);
   assert.deepEqual(mainChannels, EXPECTED_HANDLE_CHANNELS);
   assert.deepEqual(preloadChannels, EXPECTED_HANDLE_CHANNELS);
 });

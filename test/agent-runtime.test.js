@@ -1110,3 +1110,63 @@ test("isConversationRunning は帰属先の会話（renderer ID／backend ID）�
   assert.equal(runtime.conversationThreads.get("keep"), "thread-keep");
   assert.deepEqual([...runtime.sessionCache.keys()], [signature("keep")]);
 });
+
+test("モデルを A から B へ切り替えると、同じ会話の次ターンは同じスレッドを resume.model=B / turn/start.model=B で実行する", async () => {
+  const requests = [];
+  const startMock = mock.method(CodexAppServerClient.prototype, "start", async function () {});
+  const requestMock = mock.method(CodexAppServerClient.prototype, "request", async function (method, params) {
+    requests.push({ method, params });
+    if (method === "thread/start") return { thread: { id: "thread-model-switch" } };
+    if (method === "turn/start") return { turn: { id: `turn-${requests.length}` } };
+    return {};
+  });
+  const nextNotificationMock = mock.method(CodexAppServerClient.prototype, "nextNotification", async function () {
+    if (!this.__testThreadStarted) {
+      this.__testThreadStarted = true;
+      return { method: "thread/started", params: { thread: { id: "thread-model-switch" } } };
+    }
+    return { method: "turn/completed", params: { turn: { status: "completed" } } };
+  });
+  const closeMock = mock.method(CodexAppServerClient.prototype, "close", function () {});
+
+  try {
+    const runtime = new AgentRuntime({
+      authService: createAuthService("authenticated"),
+      logger: { info() {}, error() {} }
+    });
+
+    const first = await runtime.submitPrompt("first", createProviderSettings({ oauthModelId: "model-a" }), {
+      requestId: "req-1",
+      conversationId: "conv-model-switch"
+    });
+    assert.equal(first.ok, true);
+
+    // Mirrors what providers:saveModel does after persisting a new model: invalidate the session cache.
+    runtime.refreshProviderSettings();
+
+    const second = await runtime.submitPrompt("second", createProviderSettings({ oauthModelId: "model-b" }), {
+      requestId: "req-2",
+      conversationId: "conv-model-switch"
+    });
+    assert.equal(second.ok, true);
+
+    const threadStarts = requests.filter((entry) => entry.method === "thread/start");
+    const threadResumes = requests.filter((entry) => entry.method === "thread/resume");
+    const turnStarts = requests.filter((entry) => entry.method === "turn/start");
+
+    assert.equal(threadStarts.length, 1);
+    assert.equal(threadStarts[0].params.model, "model-a");
+    assert.equal(threadResumes.length, 1);
+    assert.equal(threadResumes[0].params.threadId, "thread-model-switch");
+    assert.equal(threadResumes[0].params.model, "model-b");
+    assert.equal(turnStarts.length, 2);
+    assert.equal(turnStarts[0].params.model, "model-a");
+    assert.equal(turnStarts[1].params.model, "model-b");
+    assert.equal(turnStarts[1].params.threadId, "thread-model-switch");
+  } finally {
+    closeMock.mock.restore();
+    nextNotificationMock.mock.restore();
+    requestMock.mock.restore();
+    startMock.mock.restore();
+  }
+});

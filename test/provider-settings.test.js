@@ -445,3 +445,110 @@ test("browserSettings: 保存ファイル内の不正値は項目ごとに既定
   const service = new ProviderSettingsService({ storagePath, logger: { info() {}, error() {} } });
   assert.deepEqual(service.getState().browserSettings, { enabled: true, autoOpenOnToolUse: false, evaluateEnabled: false });
 });
+
+test("saveModel: oauthModelId だけを更新し、他設定・再起動後の値を保持する", () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "lilto-provider-model-"));
+  const storagePath = path.join(tempDir, "providers.json");
+  const service = new ProviderSettingsService({ storagePath, logger: { info() {}, error() {} } });
+
+  service.save({
+    activeProvider: "oauth",
+    oauthProvider: "openai-codex",
+    oauthModelId: "model-a",
+    customProvider: { name: "my-custom", baseUrl: "https://example.com/v1", apiKey: "secret", modelId: "custom-a" },
+    networkProxy: { useProxy: true }
+  });
+
+  const result = service.saveModel({ expectedActiveProvider: "oauth", modelId: "model-b" });
+  assert.equal(result.ok, true);
+  assert.equal(result.state.oauthModelId, "model-b");
+  assert.equal(result.state.customProvider.modelId, "custom-a");
+  assert.equal(result.state.customProvider.apiKey, "secret");
+  assert.equal(result.state.networkProxy.useProxy, true);
+
+  const reloaded = new ProviderSettingsService({ storagePath, logger: { info() {}, error() {} } });
+  assert.equal(reloaded.getState().oauthModelId, "model-b");
+  assert.equal(reloaded.getState().customProvider.modelId, "custom-a");
+});
+
+test("saveModel: カスタムは customProvider.modelId だけを更新する", () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "lilto-provider-model-"));
+  const storagePath = path.join(tempDir, "providers.json");
+  const service = new ProviderSettingsService({ storagePath, logger: { info() {}, error() {} } });
+
+  service.save({
+    activeProvider: "custom-openai-completions",
+    oauthProvider: "openai-codex",
+    oauthModelId: "model-a",
+    customProvider: { name: "my-custom", baseUrl: "https://example.com/v1", apiKey: "secret", modelId: "custom-a" },
+    networkProxy: { useProxy: false }
+  });
+
+  const result = service.saveModel({ expectedActiveProvider: "custom-openai-completions", modelId: "custom-b" });
+  assert.equal(result.ok, true);
+  assert.equal(result.state.customProvider.modelId, "custom-b");
+  assert.equal(result.state.oauthModelId, "model-a");
+});
+
+test("saveModel: 空 ID は拒否して値を変更しない", () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "lilto-provider-model-"));
+  const storagePath = path.join(tempDir, "providers.json");
+  const service = new ProviderSettingsService({ storagePath, logger: { info() {}, error() {} } });
+  service.save({
+    activeProvider: "oauth",
+    oauthProvider: "openai-codex",
+    oauthModelId: "model-a",
+    customProvider: { name: "", baseUrl: "", apiKey: "", modelId: "" },
+    networkProxy: { useProxy: false }
+  });
+
+  const result = service.saveModel({ expectedActiveProvider: "oauth", modelId: "   " });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, "INVALID_MODEL_ID");
+  assert.equal(service.getState().oauthModelId, "model-a");
+});
+
+test("saveModel: expectedActiveProvider が現在値と不一致なら競合として拒否する", () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "lilto-provider-model-"));
+  const storagePath = path.join(tempDir, "providers.json");
+  const service = new ProviderSettingsService({ storagePath, logger: { info() {}, error() {} } });
+  service.save({
+    activeProvider: "oauth",
+    oauthProvider: "openai-codex",
+    oauthModelId: "model-a",
+    customProvider: { name: "", baseUrl: "", apiKey: "", modelId: "" },
+    networkProxy: { useProxy: false }
+  });
+
+  const result = service.saveModel({ expectedActiveProvider: "custom-openai-completions", modelId: "model-b" });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, "PROVIDER_MISMATCH");
+  assert.equal(service.getState().oauthModelId, "model-a");
+});
+
+test("saveModel: 永続化に失敗した場合は従来のファイルとメモリ値を保持する", () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "lilto-provider-model-"));
+  const storagePath = path.join(tempDir, "providers.json");
+  const service = new ProviderSettingsService({ storagePath, logger: { info() {}, error() {} } });
+  service.save({
+    activeProvider: "oauth",
+    oauthProvider: "openai-codex",
+    oauthModelId: "model-a",
+    customProvider: { name: "", baseUrl: "", apiKey: "", modelId: "" },
+    networkProxy: { useProxy: false }
+  });
+  // Replace the destination file with a directory of the same name, so the
+  // temp-file-then-rename step fails on any platform (POSIX and Windows both
+  // refuse to rename a file onto an existing directory).
+  fs.unlinkSync(storagePath);
+  fs.mkdirSync(storagePath);
+  try {
+    const result = service.saveModel({ expectedActiveProvider: "oauth", modelId: "model-b" });
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, "MODEL_PERSIST_FAILED");
+    assert.equal(service.getState().oauthModelId, "model-a");
+    assert.equal(fs.statSync(storagePath).isDirectory(), true);
+  } finally {
+    fs.rmSync(storagePath, { recursive: true, force: true });
+  }
+});

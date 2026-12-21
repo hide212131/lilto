@@ -5,24 +5,12 @@ import type { HeartbeatAssistantStatus } from "../../shared/heartbeat-assistant.
 import type { AuthState, ActiveProvider, PluginAppInfo, PluginCatalogInfo, PluginInfo, ProviderSettings, SkillInfo, SkillUpdateInfo } from "../types.js";
 import type { OAuthProviderId, WindowsSandboxMode } from "../../shared/provider-settings.js";
 import type { SchedulerScheduleSummary } from "../../shared/scheduler.js";
+import { buildModelOptions, type ModelOption } from "../model-options.js";
 
 type ListedModel = {
   id: string;
   displayName: string;
 };
-
-function buildModelOptions(models: ListedModel[], selectedId: string, emptyLabel: string): ListedModel[] {
-  const trimmedSelectedId = selectedId.trim();
-  if (models.length === 0) {
-    return trimmedSelectedId
-      ? [{ id: trimmedSelectedId, displayName: trimmedSelectedId }]
-      : [{ id: "", displayName: emptyLabel }];
-  }
-  if (!trimmedSelectedId || models.some((model) => model.id === trimmedSelectedId)) {
-    return models;
-  }
-  return [{ id: trimmedSelectedId, displayName: trimmedSelectedId }, ...models];
-}
 
 @customElement("lilt-settings-modal")
 export class LiltSettingsModal extends LitElement {
@@ -807,13 +795,13 @@ export class LiltSettingsModal extends LitElement {
             <select
               class="field-select"
               id="oauth-model"
-              .disabled=${this._oauthModelsLoading || this._oauthModelOptions.length === 0}
+              .disabled=${this._oauthModelsLoading || this._oauthModels.length === 0}
               .value=${live(this._oauthModelId || "")}
               @change=${(e: Event) => {
                 this._oauthModelId = (e.target as HTMLSelectElement).value || "";
               }}
             >
-              ${this._oauthModelOptions.map((model) => html`<option value=${model.id}>${model.displayName}</option>`)}
+              ${this._oauthModelOptions.map((model) => html`<option value=${model.id} ?disabled=${model.disabled}>${model.displayName}</option>`)}
             </select>
             <button .disabled=${this._oauthModelsLoading} @click=${this._loadOauthModels}>
               ${this._oauthModelsLoading ? "取得中..." : "モデル一覧を取得"}
@@ -872,13 +860,13 @@ export class LiltSettingsModal extends LitElement {
               <select
                 class="field-select"
                 id="custom-model-id"
-                .disabled=${this._customModelsLoading || this._customModelOptions.length === 0}
+                .disabled=${this._customModelsLoading || this._customModels.length === 0}
                 .value=${live(this._customModelId || "")}
                 @change=${(e: Event) => {
                   this._customModelId = (e.target as HTMLSelectElement).value || "";
                 }}
               >
-                ${this._customModelOptions.map((model) => html`<option value=${model.id}>${model.displayName}</option>`)}
+                ${this._customModelOptions.map((model) => html`<option value=${model.id} ?disabled=${model.disabled}>${model.displayName}</option>`)}
               </select>
               <button .disabled=${this._customModelsLoading} @click=${this._loadCustomModels}>
                 ${this._customModelsLoading ? "取得中..." : "モデル一覧を取得"}
@@ -954,11 +942,11 @@ export class LiltSettingsModal extends LitElement {
     `;
   }
 
-  private get _oauthModelOptions(): ListedModel[] {
+  private get _oauthModelOptions(): ModelOption[] {
     return buildModelOptions(this._oauthModels, this._oauthModelId, "モデル一覧を取得してください");
   }
 
-  private get _customModelOptions(): ListedModel[] {
+  private get _customModelOptions(): ModelOption[] {
     return buildModelOptions(this._customModels, this._customModelId, "API key / Base URL を入力して一覧取得");
   }
 
@@ -2195,9 +2183,6 @@ export class LiltSettingsModal extends LitElement {
         return;
       }
       this._oauthModels = result.models;
-      if (!this._oauthModelId.trim() && result.models[0]) {
-        this._oauthModelId = result.models[0].id;
-      }
       this._oauthModelsStatus = result.models.length > 0 ? `${result.models.length} 件取得しました。` : "利用可能なモデルがありません。";
     } finally {
       this._oauthModelsLoading = false;
@@ -2224,9 +2209,6 @@ export class LiltSettingsModal extends LitElement {
         return;
       }
       this._customModels = result.models;
-      if (!this._customModelId.trim() && result.models[0]) {
-        this._customModelId = result.models[0].id;
-      }
       this._customModelsStatus = result.models.length > 0 ? `${result.models.length} 件取得しました。` : "利用可能なモデルがありません。";
     } finally {
       this._customModelsLoading = false;

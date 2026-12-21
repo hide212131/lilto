@@ -34,7 +34,8 @@ function setup({
   listPlugins = async () => ({ ok: false }),
   submitPrompt = async () => ({ ok: true, text: "done" }),
   sessionPinStore = fakeSessionPinStore(),
-  sessionPinNamespace = "ns"
+  sessionPinNamespace = "ns",
+  getProviderSettings = () => ({})
 } = {}) {
   const handlers = new Map();
   const events = [];
@@ -59,7 +60,7 @@ function setup({
   });
   exported.registerAgentConversationIpcHandlers({
     agentRuntime: { submitPrompt, isConversationRunning: running, forgetConversation: (id) => forgotten.push(id), abort: (id) => aborted.push(id), steerPrompt: async (text, id) => { steered.push([text, id]); return { ok: true }; } },
-    providerSettingsService: { getState: () => ({}) }, notificationService: {},
+    providerSettingsService: { getState: getProviderSettings }, notificationService: {},
     pluginService: { listPlugins }, conversationHistory, scheduler, sessionPinStore, sessionPinNamespace
   });
   return { invoke: (name, payload) => handlers.get(name)(null, payload), events, aborted, steered, forgotten, sessionPinStore };
@@ -391,3 +392,23 @@ for (const [channel, kind] of [["conversations:archive", "archive"], ["conversat
     assert.equal(sessionPinStore.pinned.has("t1"), true);
   });
 }
+
+test("agent:submitPrompt は呼び出し時点の providerSettingsService.getState() を毎回読んで Runtime に渡す", async () => {
+  const receivedModelIds = [];
+  let oauthModelId = "model-a";
+  const ipc = setup({
+    getProviderSettings: () => ({ oauthModelId }),
+    submitPrompt: async (_text, settings) => {
+      receivedModelIds.push(settings.oauthModelId);
+      return { ok: true, text: "done" };
+    }
+  });
+
+  await ipc.invoke("agent:submitPrompt", { text: "first", conversationId: "conv-1" });
+  // Simulates providers:saveModel persisting a new model between two normal-turn submits
+  // (cron follow-ups and heartbeat patrol read the same service the same way).
+  oauthModelId = "model-b";
+  await ipc.invoke("agent:submitPrompt", { text: "second", conversationId: "conv-1" });
+
+  assert.deepEqual(receivedModelIds, ["model-a", "model-b"]);
+});

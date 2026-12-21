@@ -1,6 +1,10 @@
 import { createLogger, type Logger } from "./logger";
 import { CodexAppServerClient } from "./codex-app-server-client";
+import { resolveCodexProcessEnvironment } from "./codex-environment";
+import { resolvePackagedCodexBinary } from "./app-paths";
 import type { CustomProviderSettings, NetworkProxySettings, OAuthProviderId } from "../shared/provider-settings";
+
+const CUSTOM_MODELS_FETCH_TIMEOUT_MS = 10_000;
 
 export type ListedModel = {
   id: string;
@@ -118,6 +122,7 @@ export class ModelCatalogService {
       logger?: Logger;
       fetchImpl?: typeof fetch;
       spawnImpl?: typeof import("node:child_process").spawn;
+      customFetchTimeoutMs?: number;
     }
   ) {}
 
@@ -125,12 +130,39 @@ export class ModelCatalogService {
     return this.options.logger ?? createLogger("models");
   }
 
-  async listOauthModels(_provider: OAuthProviderId, networkProxy: NetworkProxySettings): Promise<ModelCatalogResult> {
+  /** Serializes models:list calls so a slow request's scoped proxy-env mutation cannot leak into a concurrent one. */
+  private _queue: Promise<unknown> = Promise.resolve();
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const result = this._queue.then(task, task);
+    this._queue = result.catch(() => {});
+    return result;
+  }
+
+  async listOauthModels(provider: OAuthProviderId, networkProxy: NetworkProxySettings): Promise<ModelCatalogResult> {
+    return this.enqueue(() => this._listOauthModels(provider, networkProxy));
+  }
+
+  async listCustomProviderModels(
+    provider: Pick<CustomProviderSettings, "baseUrl" | "apiKey">,
+    networkProxy: NetworkProxySettings
+  ): Promise<ModelCatalogResult> {
+    return this.enqueue(() => this._listCustomProviderModels(provider, networkProxy));
+  }
+
+  private async _listOauthModels(_provider: OAuthProviderId, networkProxy: NetworkProxySettings): Promise<ModelCatalogResult> {
     const restoreProxyEnv = withScopedProxyEnvironment(networkProxy);
+    // In a packaged build, resolve the same bundled codex binary the runtime uses, instead of
+    // falling back to a PATH-resolved `codex` that may not exist or may differ in version.
+    const packagedCodex = resolvePackagedCodexBinary();
+    const invocationEnv = await resolveCodexProcessEnvironment({
+      codexHomeDir: this.options.codexHomeDir,
+      prependPathEntries: packagedCodex?.extraPath ? [packagedCodex.extraPath] : undefined
+    });
     const client = new CodexAppServerClient({
       homeDir: this.options.homeDir,
       codexHomeDir: this.options.codexHomeDir,
-      codexCommand: this.options.codexCommand,
+      codexCommand: this.options.codexCommand ?? packagedCodex?.command,
+      invocationEnv,
       logger: this.logger,
       spawnImpl: this.options.spawnImpl
     });
@@ -157,11 +189,14 @@ export class ModelCatalogService {
     }
   }
 
-  async listCustomProviderModels(
+  private async _listCustomProviderModels(
     provider: Pick<CustomProviderSettings, "baseUrl" | "apiKey">,
     networkProxy: NetworkProxySettings
   ): Promise<ModelCatalogResult> {
     const restoreProxyEnv = withScopedProxyEnvironment(networkProxy);
+    const timeoutMs = this.options.customFetchTimeoutMs ?? CUSTOM_MODELS_FETCH_TIMEOUT_MS;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const baseUrl = normalizeBaseUrl(provider.baseUrl);
       const headers: Record<string, string> = {};
@@ -179,7 +214,8 @@ export class ModelCatalogService {
       }
 
       const response = await (this.options.fetchImpl ?? fetch)(`${baseUrl}/models`, {
-        headers
+        headers,
+        signal: controller.signal
       });
       if (!response.ok) {
         return {
@@ -198,7 +234,10 @@ export class ModelCatalogService {
         : [];
       return { ok: true, models: toListedModels(models) };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const isTimeout = error instanceof Error && error.name === "AbortError";
+      const message = isTimeout
+        ? `モデル一覧の取得がタイムアウトしました（${timeoutMs / 1000}秒）`
+        : error instanceof Error ? error.message : String(error);
       this.logger.error("custom_models_list_failed", { message });
       return {
         ok: false,
@@ -208,6 +247,7 @@ export class ModelCatalogService {
         }
       };
     } finally {
+      clearTimeout(timeout);
       restoreProxyEnv();
     }
   }
