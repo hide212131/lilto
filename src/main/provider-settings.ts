@@ -36,6 +36,16 @@ export type ProviderSettingsSaveResult =
   | { ok: true; state: ProviderSettings }
   | { ok: false; error: { code: "INVALID_PROVIDER_SETTINGS"; message: string } };
 
+export type ProviderSettingsSaveModelResult =
+  | { ok: true; state: ProviderSettings }
+  | {
+      ok: false;
+      error: {
+        code: "INVALID_MODEL_ID" | "PROVIDER_MISMATCH" | "MODEL_PERSIST_FAILED";
+        message: string;
+      };
+    };
+
 const DEFAULT_MODEL_ID = "";
 const PROVIDER_SETTINGS_PATH_ENV = "LILTO_PROVIDER_SETTINGS_PATH";
 
@@ -320,6 +330,14 @@ export class ProviderSettingsService {
     fs.writeFileSync(this.storagePath, JSON.stringify(this.state, null, 2), "utf8");
   }
 
+  /** Writes to a temp file in the same directory and renames it over the target, so a failure never leaves a partial file. */
+  private persistAtomic(next: ProviderSettings): void {
+    const dir = path.dirname(this.storagePath);
+    const tmpPath = path.join(dir, `.${path.basename(this.storagePath)}.${process.pid}.${Date.now()}.tmp`);
+    fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2), "utf8");
+    fs.renameSync(tmpPath, this.storagePath);
+  }
+
   getState(): ProviderSettings {
     return {
       ...this.state,
@@ -364,6 +382,62 @@ export class ProviderSettingsService {
     this.state.updatedAt = Date.now();
     this.persist();
 
+    return { ok: true, state: this.getState() };
+  }
+
+  /**
+   * Updates only the active provider's model field. Validates against the current state at call
+   * time (so a stale `expectedActiveProvider` after a provider switch is rejected as a conflict),
+   * persists atomically, and only then publishes the new in-memory state. Unlike save(), this
+   * never mutates this.state before the write succeeds.
+   */
+  saveModel(payload: { expectedActiveProvider: ActiveProvider; modelId: string }): ProviderSettingsSaveModelResult {
+    const modelId = payload.modelId.trim();
+    if (!modelId) {
+      return {
+        ok: false,
+        error: { code: "INVALID_MODEL_ID", message: "modelId は空にできません" }
+      };
+    }
+    if (payload.expectedActiveProvider !== this.state.activeProvider) {
+      return {
+        ok: false,
+        error: {
+          code: "PROVIDER_MISMATCH",
+          message: "アクティブなプロバイダが変更されたため、モデルを保存できませんでした"
+        }
+      };
+    }
+
+    const next: ProviderSettings = {
+      ...this.state,
+      customProvider: { ...this.state.customProvider },
+      networkProxy: { ...this.state.networkProxy },
+      windowsSandbox: { ...this.state.windowsSandbox },
+      chatSettings: { ...this.state.chatSettings },
+      heartbeatSettings: { ...this.state.heartbeatSettings },
+      browserSettings: { ...this.state.browserSettings },
+      updatedAt: Date.now()
+    };
+    if (next.activeProvider === "custom-openai-completions") {
+      next.customProvider.modelId = modelId;
+    } else {
+      next.oauthModelId = modelId;
+    }
+
+    try {
+      this.persistAtomic(next);
+    } catch (error) {
+      return {
+        ok: false,
+        error: {
+          code: "MODEL_PERSIST_FAILED",
+          message: `モデルを保存できませんでした: ${error instanceof Error ? error.message : String(error)}`
+        }
+      };
+    }
+
+    this.state = next;
     return { ok: true, state: this.getState() };
   }
 }

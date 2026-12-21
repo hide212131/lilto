@@ -92,3 +92,65 @@ test("ModelCatalogService は codex app-server の model/list を ChatGPT モデ
     { id: MODEL_BETA, displayName: "Model Beta" }
   ]);
 });
+
+test("ModelCatalogService はカスタム一覧取得をタイムアウトさせ、後続取得を止めない", async () => {
+  const service = new ModelCatalogService({
+    codexHomeDir: "/tmp/codex-home",
+    customFetchTimeoutMs: 20,
+    fetchImpl: (_url, { signal }) => new Promise((resolve, reject) => {
+      signal.addEventListener("abort", () => {
+        const error = new Error("The operation was aborted");
+        error.name = "AbortError";
+        reject(error);
+      });
+    }),
+    logger: { info() {}, error() {} }
+  });
+
+  const result = await service.listCustomProviderModels(
+    { baseUrl: "https://api.example.com/v1", apiKey: "sk-test" },
+    { useProxy: false }
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, "CUSTOM_MODELS_FETCH_FAILED");
+  assert.match(result.error.message, /タイムアウト/);
+
+  const second = await service.listCustomProviderModels(
+    { baseUrl: "https://api.example.com/v1", apiKey: "sk-test" },
+    { useProxy: false }
+  );
+  assert.equal(second.ok, false);
+});
+
+test("ModelCatalogService は models:list 呼び出しを直列化する", async () => {
+  const order = [];
+  let releaseFirst;
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  let callCount = 0;
+
+  const service = new ModelCatalogService({
+    codexHomeDir: "/tmp/codex-home",
+    fetchImpl: async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        order.push("first-start");
+        await firstGate;
+        order.push("first-end");
+      } else {
+        order.push("second-start");
+      }
+      return { ok: true, async json() { return { data: [{ id: MODEL_ALPHA }] }; } };
+    },
+    logger: { info() {}, error() {} }
+  });
+
+  const firstPromise = service.listCustomProviderModels({ baseUrl: "https://api.example.com/v1", apiKey: "k" }, { useProxy: false });
+  const secondPromise = service.listCustomProviderModels({ baseUrl: "https://api.example.com/v1", apiKey: "k" }, { useProxy: false });
+
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(order, ["first-start"]);
+  releaseFirst();
+
+  await Promise.all([firstPromise, secondPromise]);
+  assert.deepEqual(order, ["first-start", "first-end", "second-start"]);
+});
