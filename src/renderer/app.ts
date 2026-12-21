@@ -8,8 +8,10 @@ import {
   HEARTBEAT_ASSISTANT_SESSION_ID,
   HEARTBEAT_INTERNAL_SCHEDULE_ID
 } from "../shared/heartbeat-assistant.js";
-import type { AuthState, ProviderSettings, Message, AssistantProgress, AssistantToolProgress, Session } from "./types.js";
+import type { AuthState, ListedModel, ProviderSettings, Message, AssistantProgress, AssistantToolProgress, Session } from "./types.js";
 import type { OAuthProviderId } from "../shared/provider-settings.js";
+import { buildModelOptions } from "./model-options.js";
+import type { ModelListState } from "./components/composer.js";
 import {
   buildConditionalSchedulerFollowUpPrompt,
   parseSchedulerNotificationDecision,
@@ -129,6 +131,11 @@ export class LiltApp extends LitElement {
   @property({ type: Number }) browserEffectiveWidth = 0;
   @property({ type: Boolean }) browserTooNarrow = false;
   @property({ type: Boolean }) private _browserResizing = false;
+  @property({ attribute: false }) private _models: ListedModel[] = [];
+  @property({ attribute: false }) private _modelListState: ModelListState = "pending";
+  @property({ attribute: false }) private _modelListMessage = "";
+  @property({ type: Boolean }) private _modelSaving = false;
+  @property({ type: Boolean }) private _settingsShowing = false;
 
   @query(".body") private _body!: HTMLDivElement;
   @query("lilt-composer") private _composer!: LiltComposer;
@@ -145,6 +152,9 @@ export class LiltApp extends LitElement {
   private _unsubscribeOpenConversationListener: (() => void) | null = null;
   private _unsubscribeAppUpdateListener: (() => void) | null = null;
   private _unsubscribeAppUpdateOpenListener: (() => void) | null = null;
+  private _modelFetchKey: string | null = null;
+  private _modelFetchGeneration = 0;
+  private _modelSaveInFlight: Promise<unknown> | null = null;
   private _conversationRuns = new Map<string, ConversationRun>();
   private _conversationLoopStates = new Map<string, LoopState>();
   private _completedForegroundRequests = new Map<string, CompletedForegroundResponse | null>();
@@ -315,6 +325,7 @@ export class LiltApp extends LitElement {
     this._unsubscribeAuthListener = window.lilto.onAuthStateChanged((state) => {
       this.authState = state;
       this._syncSendability();
+      this._refreshModelList();
     });
     this._unsubscribeLoopListener = window.lilto.onAgentLoopEvent((event) => {
       this._onLoopEvent(event);
@@ -645,6 +656,126 @@ export class LiltApp extends LitElement {
     this.authState = authState;
     this.providerSettings = providerSettings;
     this._syncSendability();
+    this._refreshModelList();
+  }
+
+  private _activeProviderModelId(): string {
+    return this.providerSettings.activeProvider === "custom-openai-completions"
+      ? this.providerSettings.customProvider.modelId
+      : this.providerSettings.oauthModelId;
+  }
+
+  private _modelLabel(): string {
+    if (this.providerSettings.activeProvider === "oauth") {
+      return "モデル · ChatGPT Login";
+    }
+    const name = this.providerSettings.customProvider.name.trim();
+    return `モデル · ${name || "API Key"}`;
+  }
+
+  /** null = not ready to fetch (yet). Re-authentication re-derives a new key via authState.updatedAt. */
+  private _modelFetchDependencyKey(): string | null {
+    const ps = this.providerSettings;
+    if (ps.activeProvider === "oauth") {
+      if (this.authState?.phase !== "authenticated" || this.authState.provider !== ps.oauthProvider) return null;
+      return JSON.stringify({
+        mode: "oauth",
+        oauthProvider: ps.oauthProvider,
+        useProxy: ps.networkProxy.useProxy,
+        authUpdatedAt: this.authState.updatedAt
+      });
+    }
+    const cp = ps.customProvider;
+    if (!cp.baseUrl.trim() && !cp.apiKey.trim()) return null;
+    return JSON.stringify({
+      mode: "custom-openai-completions",
+      baseUrl: cp.baseUrl.trim(),
+      apiKey: cp.apiKey,
+      useProxy: ps.networkProxy.useProxy
+    });
+  }
+
+  private _refreshModelList(force = false) {
+    const key = this._modelFetchDependencyKey();
+    if (key === null) {
+      this._modelFetchKey = null;
+      this._models = [];
+      this._modelListState = "pending";
+      this._modelListMessage = "";
+      return;
+    }
+    if (!force && key === this._modelFetchKey && this._modelListState !== "pending") return;
+    this._modelFetchKey = key;
+    const generation = ++this._modelFetchGeneration;
+    this._modelListState = "loading";
+    this._modelListMessage = "";
+    void this._fetchModelList(key, generation);
+  }
+
+  private async _fetchModelList(key: string, generation: number) {
+    const ps = this.providerSettings;
+    const payload = ps.activeProvider === "oauth"
+      ? { mode: "oauth", oauthProvider: ps.oauthProvider, networkProxy: ps.networkProxy }
+      : {
+          mode: "custom-openai-completions",
+          customProvider: { baseUrl: ps.customProvider.baseUrl, apiKey: ps.customProvider.apiKey },
+          networkProxy: ps.networkProxy
+        };
+    let result: Awaited<ReturnType<typeof window.lilto.listModels>>;
+    try {
+      result = await window.lilto.listModels(payload);
+    } catch (error) {
+      result = { ok: false, error: { code: "UNEXPECTED", message: error instanceof Error ? error.message : String(error) } };
+    }
+    // A newer fetch (by generation) or a changed dependency key supersedes this response.
+    if (generation !== this._modelFetchGeneration || key !== this._modelFetchKey) return;
+    if (result.ok) {
+      this._models = result.models;
+      this._modelListState = result.models.length > 0 ? "ready" : "empty";
+      this._modelListMessage = result.models.length > 0 ? "" : "利用可能なモデルがありません";
+    } else {
+      this._models = [];
+      this._modelListState = "error";
+      this._modelListMessage = `${result.error.code}: ${result.error.message}`;
+    }
+  }
+
+  private async _refetchProviderSettingsAfterUnknownResult() {
+    this.providerSettings = await window.lilto.getProviderSettings();
+    this._syncSendability();
+    this._refreshModelList();
+  }
+
+  private async _onModelChange(e: CustomEvent<{ modelId: string }>) {
+    const modelId = e.detail.modelId.trim();
+    const currentId = this._activeProviderModelId().trim();
+    if (!modelId || modelId === currentId) return;
+    if (this._modelSaving || this.isSending) return;
+    if (this.settingsOpen || this._settingsShowing) return;
+    if (this._modelListState === "ready" && !this._models.some((model) => model.id === modelId)) return;
+
+    this._modelSaving = true;
+    const expectedActiveProvider = this.providerSettings.activeProvider;
+    const task = window.lilto.saveProviderModel({ expectedActiveProvider, modelId });
+    this._modelSaveInFlight = task;
+    try {
+      const result = await task;
+      if (result.ok) {
+        this.providerSettings = result.state;
+        this._syncSendability();
+      } else if (result.error.code === "PROVIDER_MISMATCH") {
+        await this._refetchProviderSettingsAfterUnknownResult();
+      }
+    } catch {
+      await this._refetchProviderSettingsAfterUnknownResult();
+    } finally {
+      if (this._modelSaveInFlight === task) this._modelSaveInFlight = null;
+      this._modelSaving = false;
+    }
+  }
+
+  private _onModelRetry() {
+    this._refreshModelList(true);
   }
 
   private _canSend(): boolean {
@@ -750,8 +881,17 @@ export class LiltApp extends LitElement {
               .disabled=${!this._canSend()}
               .isSending=${this.isSending}
               .enterToSend=${this.providerSettings.chatSettings?.enterToSend ?? false}
+              .modelLabel=${this._modelLabel()}
+              .modelOptions=${buildModelOptions(this._models, this._activeProviderModelId(), "モデル一覧を取得してください")}
+              .modelId=${this._activeProviderModelId()}
+              .modelListState=${this._modelListState}
+              .modelListMessage=${this._modelListMessage}
+              .modelSaving=${this._modelSaving}
+              .modelPickerLocked=${this.settingsOpen || this._settingsShowing}
               @send-message=${this._onSendMessage}
               @abort-request=${this._onAbortRequest}
+              @model-change=${this._onModelChange}
+              @model-retry=${this._onModelRetry}
             ></lilt-composer>
           </div>
         </div>
@@ -923,8 +1063,16 @@ export class LiltApp extends LitElement {
   }
 
   private async _showSettings() {
-    await this._hideBrowserForDialog();
-    this.settingsOpen = true;
+    this._settingsShowing = true;
+    try {
+      // Let a picker save in flight settle before Settings reads providerSettings, so they
+      // never race over the same write.
+      if (this._modelSaveInFlight) await this._modelSaveInFlight.catch(() => {});
+      await this._hideBrowserForDialog();
+      this.settingsOpen = true;
+    } finally {
+      this._settingsShowing = false;
+    }
   }
 
   private async _showUpdateDialog() {
@@ -1154,11 +1302,13 @@ export class LiltApp extends LitElement {
   private _onAuthStateUpdated(e: CustomEvent<AuthState>) {
     this.authState = e.detail;
     this._syncSendability();
+    this._refreshModelList();
   }
 
   private _onProviderSettingsChanged(e: CustomEvent<ProviderSettings>) {
     this.providerSettings = e.detail;
     this._syncSendability();
+    this._refreshModelList();
   }
 
   private _activateSession(sessionId: string | null, migrate = false) {
@@ -1199,6 +1349,10 @@ export class LiltApp extends LitElement {
     images: PromptImage[] = [],
     options?: { conversationIdOverride?: string; choiceOrigin?: { originMessageId: string; userMessageId: string } }
   ) {
+    // _doSend always starts a new turn (steering goes through steerPrompt directly in
+    // _onSendMessage), so waiting here guarantees Main reads providerSettings only after any
+    // in-flight model save has settled, however the caller reached this point.
+    if (this._modelSaveInFlight) await this._modelSaveInFlight.catch(() => {});
     const conversationId = options?.conversationIdOverride ?? this._currentSessionId;
     if (!conversationId) {
       this._addMessage("error", "UNEXPECTED: 会話セッションを開始できませんでした");

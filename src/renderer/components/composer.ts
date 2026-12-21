@@ -1,13 +1,28 @@
 import { MAX_PROMPT_IMAGES, MAX_IMAGE_BYTES, type PromptImage } from "../../shared/prompt-images.js";
 import { LitElement, html, css } from "lit";
+import { live } from "lit/directives/live.js";
 import { customElement, property, query, state } from "lit/decorators.js";
 import { AudioRecorder } from "../audio-recorder.js";
+import type { ModelOption } from "../model-options.js";
+
+export type ModelListState = "pending" | "loading" | "ready" | "empty" | "error";
 
 @customElement("lilt-composer")
 export class LiltComposer extends LitElement {
   @property({ type: Boolean }) disabled = false;
   @property({ type: Boolean }) isSending = false;
   @property({ type: Boolean }) enterToSend = false;
+
+  /** e.g. "モデル · ChatGPT Login" or "モデル · <カスタム名 / API Key>" */
+  @property({ type: String }) modelLabel = "";
+  @property({ type: Array }) modelOptions: ModelOption[] = [];
+  @property({ type: String }) modelId = "";
+  @property({ type: String }) modelListState: ModelListState = "pending";
+  @property({ type: String }) modelListMessage = "";
+  /** True while the picker's own saved selection is in flight; blocks starting a new turn. */
+  @property({ type: Boolean }) modelSaving = false;
+  /** True while Settings is open or about to open; the picker and the modal must not write concurrently. */
+  @property({ type: Boolean }) modelPickerLocked = false;
 
   @state() private _images: PromptImage[] = [];
   @state() private _imageError = "";
@@ -188,10 +203,18 @@ export class LiltComposer extends LitElement {
       align-items: center;
       justify-content: space-between;
       gap: 10px;
+      flex-wrap: wrap;
     }
     .hint {
       font-size: 14px;
       color: var(--muted, #6b7280);
+    }
+    .left-block {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+      flex: 1 1 220px;
     }
     .hint-block {
       display: flex;
@@ -199,6 +222,51 @@ export class LiltComposer extends LitElement {
       gap: 4px;
       min-width: 0;
       flex: 1;
+    }
+    .model-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex-wrap: wrap;
+      font-size: 13px;
+      color: var(--muted, #6b7280);
+    }
+    .model-label {
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .model-select {
+      max-width: 240px;
+      min-width: 0;
+      flex: 1 1 auto;
+      font-family: "Hiragino Sans", "Yu Gothic", sans-serif;
+      font-size: 13px;
+      background: var(--surface, #ffffff);
+      color: var(--text, #1f2328);
+      border: 1px solid var(--line, #d1d5db);
+      border-radius: 6px;
+      padding: 3px 6px;
+    }
+    .model-select:disabled {
+      cursor: not-allowed;
+      opacity: 0.6;
+    }
+    .model-status {
+      font-size: 12px;
+      color: var(--muted, #6b7280);
+    }
+    .model-status.error {
+      color: #b91c1c;
+    }
+    .model-retry {
+      background: transparent;
+      color: var(--accent, #111827);
+      border: 1px solid var(--line, #d1d5db);
+      border-radius: 999px;
+      padding: 2px 10px;
+      font-size: 12px;
+      font-weight: 600;
     }
     .dictation-status {
       min-height: 20px;
@@ -234,6 +302,8 @@ export class LiltComposer extends LitElement {
       display: flex;
       gap: 8px;
       align-items: center;
+      flex-wrap: wrap;
+      justify-content: flex-end;
     }
     button {
       background: var(--accent, #111827);
@@ -301,12 +371,15 @@ export class LiltComposer extends LitElement {
             @keydown=${this._onKeyDown}
           ></textarea>
           <div class="actions">
-            <div class="hint-block">
-              <span class="hint">${hint}</span>
-              <span class="dictation-status" data-kind=${this._dictationStatusKind}>
-                ${active ? this._renderLevelMeter() : null}
-                <span>${this._dictationStatus || " "}</span>
-              </span>
+            <div class="left-block">
+              ${this._renderModelRow()}
+              <div class="hint-block">
+                <span class="hint">${hint}</span>
+                <span class="dictation-status" data-kind=${this._dictationStatusKind}>
+                  ${active ? this._renderLevelMeter() : null}
+                  <span>${this._dictationStatus || " "}</span>
+                </span>
+              </div>
             </div>
             <div class="btn-group">
               <button class="btn-attach" title="画像を添付" aria-label="画像を添付" ?disabled=${this.disabled || this._readingImages}
@@ -332,7 +405,7 @@ export class LiltComposer extends LitElement {
               ${this.isSending
                 ? html`<button class="btn-abort" @click=${this._onAbort}>中断</button>`
                 : null}
-              <button .disabled=${this.disabled || this._readingImages} @click=${this._onSend}>${this.isSending ? "追加指示を送信" : "送信"}</button>
+              <button .disabled=${this.disabled || this._readingImages || (!this.isSending && this.modelSaving)} @click=${this._onSend}>${this.isSending ? "追加指示を送信" : "送信"}</button>
             </div>
           </div>
         </div>
@@ -342,6 +415,61 @@ export class LiltComposer extends LitElement {
 
   focusInput() {
     this._textarea?.focus();
+  }
+
+  private _modelStatusText(): string {
+    switch (this.modelListState) {
+      case "loading":
+        return "モデル一覧を取得中";
+      case "empty":
+        return this.modelListMessage || "利用可能なモデルがありません";
+      case "error":
+        return this.modelListMessage || "モデル一覧を取得できませんでした";
+      case "pending":
+        return this.modelListMessage || "Settings で接続を設定してください";
+      default:
+        return this.modelSaving ? "モデルを保存中..." : (this.modelListMessage || "");
+    }
+  }
+
+  private _modelSelectDisabled(): boolean {
+    if (this.isSending || this.modelSaving || this.modelPickerLocked) return true;
+    if (this.modelListState !== "ready") return true;
+    return !this.modelOptions.some((option) => !option.disabled);
+  }
+
+  private _renderModelRow() {
+    const statusText = this._modelStatusText();
+    const showRetry = this.modelListState === "error" || this.modelListState === "empty";
+    return html`
+      <div class="model-row" title=${this.modelId || "モデル未選択"}>
+        <span class="model-label">${this.modelLabel || "モデル"}</span>
+        <select
+          class="model-select"
+          aria-label="モデル"
+          .disabled=${this._modelSelectDisabled()}
+          .value=${live(this.modelId || "")}
+          @change=${this._onModelChange}
+        >
+          ${this.modelOptions.map((option) => html`<option value=${option.id} ?disabled=${option.disabled}>${option.displayName}</option>`)}
+        </select>
+        ${statusText ? html`<span class="model-status ${this.modelListState === "error" ? "error" : ""}" role="status">${statusText}</span>` : null}
+        ${showRetry ? html`<button type="button" class="model-retry" @click=${this._onModelRetry}>再試行</button>` : null}
+      </div>
+    `;
+  }
+
+  private _onModelChange(e: Event) {
+    const modelId = (e.target as HTMLSelectElement).value;
+    this.dispatchEvent(new CustomEvent("model-change", {
+      detail: { modelId },
+      bubbles: true,
+      composed: true
+    }));
+  }
+
+  private _onModelRetry() {
+    this.dispatchEvent(new CustomEvent("model-retry", { bubbles: true, composed: true }));
   }
 
   connectedCallback() {
@@ -422,6 +550,9 @@ export class LiltComposer extends LitElement {
 
   private _onSend() {
     if (this.disabled || this._readingImages) return;
+    // Only new turns wait for the model save to settle; an in-flight turn's additional
+    // instruction (isSending === true) must keep working while the picker saves.
+    if (!this.isSending && this.modelSaving) return;
     void this._cancelRecording();
     const text = this._textarea.value.trim();
     if (!text && !this._images.length) return;
