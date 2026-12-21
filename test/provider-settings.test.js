@@ -537,17 +537,18 @@ test("saveModel: 永続化に失敗した場合は従来のファイルとメモ
     customProvider: { name: "", baseUrl: "", apiKey: "", modelId: "" },
     networkProxy: { useProxy: false }
   });
-  const before = fs.readFileSync(storagePath, "utf8");
-
-  // Make the directory read-only so the rename step fails, simulating a persistence failure.
-  fs.chmodSync(tempDir, 0o500);
+  // Replace the destination file with a directory of the same name, so the
+  // temp-file-then-rename step fails on any platform (POSIX and Windows both
+  // refuse to rename a file onto an existing directory).
+  fs.unlinkSync(storagePath);
+  fs.mkdirSync(storagePath);
   try {
     const result = service.saveModel({ expectedActiveProvider: "oauth", modelId: "model-b" });
     assert.equal(result.ok, false);
     assert.equal(result.error.code, "MODEL_PERSIST_FAILED");
     assert.equal(service.getState().oauthModelId, "model-a");
-    assert.equal(fs.readFileSync(storagePath, "utf8"), before);
+    assert.equal(fs.statSync(storagePath).isDirectory(), true);
   } finally {
-    fs.chmodSync(tempDir, 0o700);
+    fs.rmSync(storagePath, { recursive: true, force: true });
   }
 });
