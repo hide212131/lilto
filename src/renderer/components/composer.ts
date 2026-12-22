@@ -211,15 +211,19 @@ export class LiltComposer extends LitElement {
     }
     .left-block {
       display: flex;
-      flex-direction: column;
-      gap: 4px;
+      flex-direction: row;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
       min-width: 0;
       flex: 1 1 220px;
     }
     .hint-block {
       display: flex;
-      flex-direction: column;
-      gap: 4px;
+      flex-direction: row;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
       min-width: 0;
       flex: 1;
     }
@@ -237,7 +241,7 @@ export class LiltComposer extends LitElement {
       flex-shrink: 0;
     }
     .model-select {
-      max-width: 240px;
+      max-width: 180px;
       min-width: 0;
       flex: 1 1 auto;
       font-family: "Hiragino Sans", "Yu Gothic", sans-serif;
@@ -269,7 +273,6 @@ export class LiltComposer extends LitElement {
       font-weight: 600;
     }
     .dictation-status {
-      min-height: 20px;
       font-size: 13px;
       color: var(--muted, #6b7280);
       display: flex;
@@ -277,11 +280,19 @@ export class LiltComposer extends LitElement {
       gap: 10px;
       min-width: 0;
     }
+    .dictation-status[data-kind="idle"] {
+      flex: 0 0 auto;
+      width: 0;
+      overflow: hidden;
+      white-space: nowrap;
+    }
     .dictation-status[data-kind="active"] {
+      min-height: 20px;
       color: #0f766e;
       font-weight: 600;
     }
     .dictation-status[data-kind="error"] {
+      min-height: 20px;
       color: #b91c1c;
     }
     .meter {
