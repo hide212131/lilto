@@ -208,31 +208,41 @@ export class LiltComposer extends LitElement {
     .hint {
       font-size: 14px;
       color: var(--muted, #6b7280);
+      white-space: nowrap;
     }
     .left-block {
       display: flex;
       flex-direction: row;
       align-items: center;
       gap: 10px;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
       min-width: 0;
       flex: 1 1 220px;
+    }
+    @media (max-width: 600px) {
+      .left-block {
+        flex-wrap: wrap;
+      }
+      .hint-block {
+        flex-basis: 100%;
+      }
     }
     .hint-block {
       display: flex;
       flex-direction: row;
       align-items: center;
       gap: 10px;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
       min-width: 0;
-      flex: 1;
+      flex: 0 0 auto;
     }
     .model-row {
       display: flex;
       align-items: center;
       gap: 6px;
       min-width: 0;
-      flex-wrap: wrap;
+      flex: 1 1 auto;
+      flex-wrap: nowrap;
       font-size: 13px;
       color: var(--muted, #6b7280);
     }
@@ -242,8 +252,8 @@ export class LiltComposer extends LitElement {
     }
     .model-select {
       max-width: 180px;
-      min-width: 0;
-      flex: 1 1 auto;
+      min-width: 96px;
+      flex: 0 1 180px;
       font-family: "Hiragino Sans", "Yu Gothic", sans-serif;
       font-size: 13px;
       background: var(--surface, #ffffff);
@@ -259,11 +269,18 @@ export class LiltComposer extends LitElement {
     .model-status {
       font-size: 12px;
       color: var(--muted, #6b7280);
+      flex: 0 1 auto;
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .model-status.error {
       color: #b91c1c;
     }
     .model-retry {
+      white-space: nowrap;
+      flex-shrink: 0;
       background: transparent;
       color: var(--accent, #111827);
       border: 1px solid var(--line, #d1d5db);
@@ -279,6 +296,9 @@ export class LiltComposer extends LitElement {
       align-items: center;
       gap: 10px;
       min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .dictation-status[data-kind="idle"] {
       flex: 0 0 auto;
@@ -464,7 +484,7 @@ export class LiltComposer extends LitElement {
         >
           ${this.modelOptions.map((option) => html`<option value=${option.id} ?disabled=${option.disabled}>${option.displayName}</option>`)}
         </select>
-        ${statusText ? html`<span class="model-status ${this.modelListState === "error" ? "error" : ""}" role="status">${statusText}</span>` : null}
+        ${statusText ? html`<span class="model-status ${this.modelListState === "error" ? "error" : ""}" role="status" title=${statusText}>${statusText}</span>` : null}
         ${showRetry ? html`<button type="button" class="model-retry" @click=${this._onModelRetry}>再試行</button>` : null}
       </div>
     `;
